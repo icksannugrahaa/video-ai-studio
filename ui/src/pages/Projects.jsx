@@ -7,13 +7,14 @@ import { useT, useI18n } from '../i18n.jsx';
 
 const EXAMPLES = ['projects.ex1', 'projects.ex2', 'projects.ex3', 'projects.ex4'];
 const DURATIONS = [[15, 'projects.d15'], [30, 'projects.d30'], [60, 'projects.d60'], [180, 'projects.d180']];
+const SERIES_CHOICES = [[1, 'projects.single'], [0, 'projects.seriesAuto'], [3, 'projects.seriesN'], [5, 'projects.seriesN'], [10, 'projects.seriesN']];
 const FILTERS = [['all', 'projects.filter.all'], ['active', 'projects.filter.active'], ['done', 'projects.filter.done'], ['draft', 'projects.filter.draft']];
 
-function Composer({ presets, profiles }) {
+function Composer({ presets, profiles, genres }) {
   const t = useT();
   const { lang } = useI18n();
   const toast = useToast();
-  const [form, setForm] = React.useState({ prompt: '', preset: 'tiktok', target_seconds: 30, profile_id: '' });
+  const [form, setForm] = React.useState({ prompt: '', preset: 'tiktok', target_seconds: 30, profile_id: '', genre: 'auto', episodes: 1 });
   const [custom, setCustom] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const area = React.useRef(null);
@@ -26,14 +27,19 @@ function Composer({ presets, profiles }) {
 
   const preset = presets.find((p) => p.id === form.preset);
   const tooLong = preset && Number(form.target_seconds) > preset.max_seconds;
+  const genre = genres.find((g) => g.id === form.genre);
+  const seriesOk = Boolean(genre?.series);
+  const series = seriesOk && Number(form.episodes) !== 1;
 
   async function create(e) {
     e?.preventDefault();
     if (!form.prompt.trim()) { area.current?.focus(); return; }
     setBusy(true);
     try {
+      const { genre: genreId, episodes, ...rest } = form;
       const project = await api.post('/projects', {
-        ...form, target_seconds: Number(form.target_seconds), profile_id: form.profile_id ? Number(form.profile_id) : null,
+        ...rest, target_seconds: Number(form.target_seconds), profile_id: form.profile_id ? Number(form.profile_id) : null,
+        options: { genre: genreId, episodes: seriesOk ? Number(episodes) : 1 },
       });
       go(`/projects/${project.id}`);
     } catch (err) {
@@ -57,6 +63,30 @@ function Composer({ presets, profiles }) {
             {EXAMPLES.map((ex) => <button type="button" key={ex} className="example" onClick={() => setForm({ ...form, prompt: t(ex) })}>{t(ex)}</button>)}
           </div>
         )}
+        {genres.length > 0 && (
+          <div>
+            <div className="opt-label">{t('projects.genre')}</div>
+            <div className="chips">
+              {genres.map((g) => (
+                <button type="button" key={g.id} className={`chip${form.genre === g.id ? ' active' : ''}`} title={t(`genre.${g.id}.hint`)}
+                  onClick={() => setForm({ ...form, genre: g.id })}>{t(`genre.${g.id}`)}</button>
+              ))}
+            </div>
+            <p className="faint small" style={{ margin: '8px 0 0' }}>{t(`genre.${form.genre}.hint`)}</p>
+          </div>
+        )}
+        {seriesOk && (
+          <div>
+            <div className="opt-label">{t('projects.format')}</div>
+            <div className="chips">
+              {SERIES_CHOICES.map(([n, label]) => (
+                <button type="button" key={n} className={`chip${Number(form.episodes) === n ? ' active' : ''}`}
+                  onClick={() => setForm({ ...form, episodes: n })}>{t(label, { n })}</button>
+              ))}
+            </div>
+            {series && <p className="faint small" style={{ margin: '8px 0 0' }}>{t('projects.seriesHint')}</p>}
+          </div>
+        )}
         <div>
           <div className="opt-label">{t('projects.platform')}</div>
           <div className="chips">
@@ -69,7 +99,7 @@ function Composer({ presets, profiles }) {
           </div>
         </div>
         <div>
-          <div className="opt-label">{t('projects.duration')}</div>
+          <div className="opt-label">{t(series ? 'projects.durationPerEpisode' : 'projects.duration')}</div>
           <div className="chips">
             {DURATIONS.map(([s, label]) => (
               <button type="button" key={s} className={`chip${!custom && Number(form.target_seconds) === s ? ' active' : ''}`}
@@ -136,6 +166,7 @@ export default function Projects() {
   const [projects, setProjects] = React.useState(null);
   const [profiles, setProfiles] = React.useState([]);
   const [presets, setPresets] = React.useState([]);
+  const [genres, setGenres] = React.useState([]);
   const [query, setQuery] = React.useState('');
   const [filter, setFilter] = React.useState('all');
 
@@ -144,6 +175,7 @@ export default function Projects() {
     loadProjects();
     api.get('/profiles').then(setProfiles).catch(() => {});
     api.get('/presets').then(setPresets).catch(() => {});
+    api.get('/genres').then(setGenres).catch(() => {});
   }, [loadProjects]);
 
   const anyActive = projects?.some((p) => p.active_job);
@@ -179,7 +211,7 @@ export default function Projects() {
         </div>
       )}
 
-      <Composer presets={presets} profiles={profiles} />
+      <Composer presets={presets} profiles={profiles} genres={genres} />
 
       <div className="toolbar">
         <div className="row">
@@ -212,6 +244,8 @@ export default function Projects() {
               {p.active_job && <div className="small muted ellipsis">{p.active_job.message || t('projects.processing')}</div>}
               <div className="pcard-meta">
                 <span className="row" style={{ gap: 5 }}><RatioIcon aspect={presetById[p.preset]?.aspect} size={11} />{presetById[p.preset]?.label || p.preset}</span>
+                {p.options?.genre && p.options.genre !== 'auto' && <span>{t(`genre.${p.options.genre}`)}</span>}
+                {p.options?.series_outline?.episodes?.length > 0 && <span className="badge info">{t('projects.episodeBadge', { n: p.options.episode || 1, total: p.options.series_outline.episodes.length })}</span>}
                 {p.scene_count > 0 && <span>{t('projects.clipProgress', { ready: p.clips_ready, total: p.scene_count })}</span>}
                 <span>{timeAgo(p.updated_at, t, lang === 'en' ? 'en-US' : 'id-ID')}</span>
               </div>

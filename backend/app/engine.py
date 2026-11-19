@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.config import Settings
-from app.pipeline import media, planner, presets, rig, subtitles
+from app.pipeline import genres, media, planner, presets, rig, subtitles
 from app.pipeline.text import split_sentences
 from app.providers import ProviderClient, ProviderError
 from app.repo import Repo
@@ -161,14 +161,48 @@ def chain_gains(seams: list[tuple[float, float, float] | None]) -> list[tuple[fl
     return gains
 
 
-def _bible_options(board: dict) -> dict:
+def _bible_options(board: dict, current: dict | None = None) -> dict:
     """Project option updates for a planner result's bible (empty fields skipped,
-    so an edit that drops the bible keeps the stored one)."""
+    so an edit that drops the bible keeps the stored one), its genre and series.
+
+    A later episode of a series keeps the series' character, world and style word
+    for word (``current``: the stored options); new places are added to its
+    locations, never rewritten."""
+    current = current or {}
     bible = board.get("bible") or {}
     options = {f"bible_{key}": bible[key] for key in planner.BIBLE_KEYS if bible.get(key)}
+    if int(current.get("episode") or 1) > 1:
+        for key in planner.BIBLE_KEYS:
+            if key != "locations" and (current.get(f"bible_{key}") or "").strip():
+                options.pop(f"bible_{key}", None)
+        if bible.get("locations"):
+            options["bible_locations"] = planner.merge_locations(current.get("bible_locations") or "",
+                                                                 bible["locations"])
     if board.get("concept"):  # what the video promises: edits keep building on it
         options["concept"] = board["concept"]
+    if board.get("genre") and (current.get("genre") or genres.DEFAULT) == genres.DEFAULT:
+        options["genre"] = board["genre"]  # what "auto" picked: later episodes and edits keep it
+    wants_series = int(current["episodes"]) != 1 if current.get("episodes") is not None else False
+    if board.get("series", {}).get("episodes") and int(current.get("episode") or 1) <= 1 and wants_series:
+        options["series_outline"] = board["series"]
+        options["episodes"] = len(board["series"]["episodes"])
     return options
+
+
+def episode_context(options: dict) -> dict | None:
+    """What the planner needs to plan this project as an episode (``None``: one video)."""
+    episodes, number = int(options.get("episodes") or 0), int(options.get("episode") or 1)
+    outline = options.get("series_outline") or {}
+    if episodes == 1 and not outline.get("episodes"):
+        return None
+    return {"number": number, "of": episodes, "outline": outline}
+
+
+def fixed_bible(options: dict) -> dict | None:
+    """A later episode plans with the series' bible as it is."""
+    if int(options.get("episode") or 1) <= 1:
+        return None
+    return {key: options.get(f"bible_{key}") or "" for key in planner.BIBLE_KEYS}
 
 
 class JobCanceled(Exception):
@@ -246,16 +280,39 @@ class Engine:
             clip_seconds=self._clip_limit(profile), target_seconds=int(project["target_seconds"]),
             limit_seconds=int(preset["max_seconds"]), aspect=preset["aspect"], song=self._is_song(project),
             lyrics=lyrics, song_seconds=media.audible_end(music) if music else None,
+            genre=project["options"].get("genre") or genres.DEFAULT,
+            episode=episode_context(project["options"]), bible=fixed_bible(project["options"]),
         )
+        context = episode_context(project["options"])
+        if context and context["number"] <= 1 and not (context["outline"] or {}).get("episodes") \
+                and context["of"] != 1 and not board.get("series"):
+            board["series"] = self._season(job, project, profile, client, board, context["of"])
         diff = self.repo.replace_scenes(project["id"], board["scenes"])
         update = {"status": "planned"}
         if board["title"] and not project["title"]:
             update["title"] = board["title"]
-        update["options"] = _bible_options(board)
+        update["options"] = _bible_options(board, project["options"])
+        if update["options"].get("series_outline") and not project["options"].get("series_id"):
+            update["options"]["series_id"] = project["id"]
+        picked = genres.get(update["options"].get("genre"))
+        if picked and not project["options"].get("transition_set"):
+            update["options"]["transition"] = picked.transition
         if board.get("music_prompt") and not lyrics:  # a song prompt carries the lyrics: keep it
             update["options"]["music_prompt"] = board["music_prompt"]
         self.repo.update_project(job["user_id"], project["id"], update)
         return {"scenes": len(board["scenes"]), **diff}
+
+    def _season(self, job, project, profile, client, board: dict, episodes: int) -> dict:
+        """Season outline for a new series when the storyboard reply had none. The
+        episode is planned either way: without an outline it stays one video."""
+        self._progress(job, 0.8, "Menyusun outline season…")
+        try:
+            return planner.season_plan(client, profile["chat_model"], idea=project["prompt"],
+                                       language=project["language"], episodes=episodes, title=board.get("title") or "",
+                                       concept=board.get("concept"), bible=board.get("bible"))
+        except (ProviderError, planner.PlanError) as exc:
+            log.warning("project %s season outline not written: %s", project["id"], type(exc).__name__)
+            return {}
 
     def _song_first(self, job, project, profile, client) -> dict:
         """Song mode: the scenes follow the lyrics, so missing lyrics come first. If
@@ -280,7 +337,8 @@ class Engine:
             raise JobFailed("storyboard kosong — jalankan Plan dulu")
         self._progress(job, 0.2, "Menyusun prompt musik…")
         prompt = planner.music_prompt(client, profile["chat_model"], title=project["title"], scenes=scenes,
-                                      hint=(job["payload"].get("hint") or "").strip())
+                                      hint=(job["payload"].get("hint") or "").strip(),
+                                      genre=project["options"].get("genre") or "")
         self.repo.update_project(job["user_id"], project["id"], {"options": {"music_prompt": prompt}})
         return {"music_prompt": prompt}
 
@@ -331,17 +389,19 @@ class Engine:
         current = {"title": project["title"],
                    "concept": opts.get("concept") or {},
                    "bible": {key: opts.get(f"bible_{key}") or "" for key in planner.BIBLE_KEYS},
-                   "scenes": [{"visual_prompt": s["visual_prompt"], "continues": s["continues"],
-                               "narration": s["narration"], "duration": s["duration"]}
+                   "scenes": [{"location": s.get("location") or "", "visual_prompt": s["visual_prompt"],
+                               "continues": s["continues"], "narration": s["narration"], "duration": s["duration"]}
                               for s in self.repo.scenes(project["id"])]}
         self._progress(job, 0.05, "Menerapkan instruksi edit…")
         board = planner.edit_storyboard(
             client, profile["chat_model"], storyboard=current, instruction=instruction,
             language=project["language"], clip_seconds=self._clip_limit(profile),
             limit_seconds=int(preset["max_seconds"]), aspect=preset["aspect"], song=self._is_song(project),
+            genre=opts.get("genre") or genres.DEFAULT,
         )
         diff = self.repo.replace_scenes(project["id"], board["scenes"])
-        options = _bible_options(board)
+        # an edit instruction may change the bible on purpose, also in a later episode
+        options = _bible_options({**board, "series": {}}, {**opts, "episode": 1, "episodes": 1})
         if board.get("music_prompt"):
             options["music_prompt"] = board["music_prompt"]
         if options:
@@ -540,7 +600,8 @@ class Engine:
                                           sung=self._sung_during(project, scene, ws), seeded=seed is not None,
                                           previous=self._previous_shot(project, scene),
                                           correction=scene.get("correction") or "",
-                                          ends_on_image=last is not None and seed is not None)
+                                          ends_on_image=last is not None and seed is not None,
+                                          location=scene.get("location") or "")
         limit = planner.prompt_limit(profile["video_model"])
         prompt = planner.fit_prompt(parts, limit)
         full = planner.prompt_sizes(parts)[0]
@@ -671,7 +732,7 @@ class Engine:
         spaced unlike the one the model laid out made it drag five apples into new
         spots in the last second. It is skipped too when the shot counts what is
         left in the container, which the rig cannot take out."""
-        counts = planner.row_counts(scene["visual_prompt"])
+        counts = planner.row_counts(scene["visual_prompt"]) if self._counts_objects(project) else None
         if not counts or not (profile.get("vision_model") or profile["chat_model"]):
             return None
         first, final, noun = counts
@@ -759,7 +820,7 @@ class Engine:
         to start from gets a checked first frame drawn from its START, and a counting
         step gets a checked last frame edited from its first one, so the video model
         only moves between two right pictures. Anything that fails → the plain clip."""
-        if not profile.get("image_model"):
+        if not profile.get("image_model") or not self._counts_objects(project):
             return seed, None
         shot, opts = scene["visual_prompt"], project["options"]
         if seed is None:
@@ -770,7 +831,9 @@ class Engine:
             size = "1536x1024" if width > height else "1024x1536" if height > width else "1024x1024"
             seed = self._keyframe(job, profile, client, scene, ws, "start", checks, (width, height),
                                   lambda: client.generate_image(profile["image_model"],
-                                                                planner.start_frame_prompt(opts, shot), size=size))
+                                                                planner.start_frame_prompt(
+                                                                    opts, shot, scene.get("location") or ""),
+                                                                size=size))
             if seed is None:
                 return None, None
         if not planner.moves_objects(shot):
@@ -845,7 +908,8 @@ class Engine:
         prev = self._previous_clip(project, scene, ws)
         scenes = self.repo.scenes(project["id"])
         first = next(s for s in scenes if s["id"] == scene["id"])
-        checks = planner.sequence_checks(scenes, first)
+        # a story shot promises no counts: only its seam is checked, never a billed retake for a prop
+        checks = planner.sequence_checks(scenes, first) if self._counts_objects(project) else None
         notes: dict[str, list[str]] = {}
 
         def flaws(clip: Path) -> tuple[Path, list[str] | None, float]:
@@ -1015,6 +1079,10 @@ class Engine:
             return ""
         start, end = self._scene_span(project, scene, ws)
         return planner.sung_direction(project["options"], start, end)
+
+    @staticmethod
+    def _counts_objects(project: dict) -> bool:
+        return planner.counts_objects(project["options"].get("genre"))
 
     @staticmethod
     def _is_song(project: dict) -> bool:

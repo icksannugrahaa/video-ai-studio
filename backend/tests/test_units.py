@@ -35,10 +35,11 @@ def test_extract_json_and_normalize():
     reply = 'Sure!\n```json\n{"title":"T","scenes":[{"visual_prompt":"a","narration":"n","duration":12},' \
             '{"visual_prompt":"","duration":3},{"visual_prompt":"b","duration":"x"}]}\n```'
     board = planner.normalize(planner.extract_json(reply), clip_seconds=5, limit_seconds=60)
-    assert board == {"title": "T", "music_prompt": "", "bible": {"character": "", "world": "", "style": ""}, "concept": {},
+    assert board == {"title": "T", "music_prompt": "", "genre": "", "series": {}, "concept": {},
+                     "bible": {"character": "", "world": "", "style": "", "locations": ""},
                      "scenes": [
-        {"visual_prompt": "a", "narration": "n", "duration": 5.0, "continues": False},
-        {"visual_prompt": "b", "narration": "", "duration": 5.0, "continues": False},
+        {"visual_prompt": "a", "narration": "n", "duration": 5.0, "continues": False, "location": ""},
+        {"visual_prompt": "b", "narration": "", "duration": 5.0, "continues": False, "location": ""},
     ]}
     capped = planner.normalize({"scenes": [{"visual_prompt": "x", "duration": 5}] * 5}, clip_seconds=5,
                                limit_seconds=12)
@@ -253,7 +254,7 @@ def test_bible_and_continues_are_normalized():
                                           {"visual_prompt": "b", "duration": 3, "continues": "yes"},
                                           {"visual_prompt": "c", "duration": 3, "continues": True}]},
                               clip_seconds=5, limit_seconds=60)
-    assert board["bible"] == {"character": "An orange cat", "world": "Jakarta", "style": ""}
+    assert board["bible"] == {"character": "An orange cat", "world": "Jakarta", "style": "", "locations": ""}
     # first scene never continues; only a real JSON true counts
     assert [s["continues"] for s in board["scenes"]] == [False, False, True]
 
@@ -443,8 +444,8 @@ def test_storyboard_takes_its_timing_and_words_from_the_song():
 def test_counted_objects_are_placed_once_and_have_room():
     from app.pipeline import planner
     assert "never repeated" in planner.SHOT_CRAFT and "none is stacked" in planner.SHOT_CRAFT
-    assert "by the third second" in planner._ONE_STEP and "empty space" in planner._SYSTEM
-    assert "{counting}" in planner._SYSTEM
+    assert "by the third second" in planner._ONE_STEP and "empty space" in planner._OBJECTS
+    assert "{counting}" in planner._OBJECTS and "{objects}" in planner._SYSTEM
     assert "including the closing shot" in planner._SYSTEM
 
 
@@ -894,7 +895,7 @@ def test_the_basket_count_goes_down_as_the_row_grows():
     end = planner.end_checks(shot)
     assert end["count"] == 3 and end["held"] == {"basket": 2}
     assert planner.row_counts(shot) == (2, 3, "apples")
-    assert "NEVER how many" not in planner._SYSTEM and "goes down by one" in planner._SYSTEM
+    assert "NEVER how many" not in planner._SYSTEM and "goes down by one" in planner._OBJECTS
 
 
 def test_trimming_for_a_prompt_limit_never_drops_the_shape_and_colour_rule():

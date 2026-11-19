@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import re
 
+from app.pipeline import genres
+
 WORDS_PER_SECOND = 2.4  # comfortable narration pace (id/en)
 MIN_CLIP_SECONDS = 4
 
@@ -25,54 +27,106 @@ Keep everything the user asked for exactly (characters, topic, place, style, lan
 open: audience, tone, the hook of the first seconds, how the video builds, and how it ends. The result must feel
 filmed and edited by a professional crew, with every shot having a reason to exist.
 
+{genre}
+{series}
+
 First turn the idea — however short or vague — into a concrete "concept" (English) and build every scene on it:
 - "promise": the one thing the viewer must get from this video, as the title would promise it (e.g. "counting
-  from 1 to 5 with fruit", "how a seed grows into a plant", "a cat's funny morning routine").
-- "beats": the ordered steps that deliver the promise, one per scene, with no filler. For learning videos pick a
-  clear, age-appropriate scope (e.g. counting 1-5, not 1-100) and teach it step by step with repetition: show
-  it, say it, then recap it at the end.
-Make the promise VISIBLE in every scene, not only spoken: the visual_prompt names the exact objects and how many
-there are. Show a count as a state of the scene, because video models render that reliably: exactly that many
-objects are on screen (counting 3 = exactly three apples on the table), and in a continuing shot the teacher or
-character adds just one more object. NEVER ask for a number of raised fingers, hand signs, or touching an object
-by its position ("the third from the left"): video models get these wrong and usually show an open waving hand.
-Keep counted objects few (at most 5), large, identical and clearly separated so the video model can render them;
-never rely on on-screen numbers or text.
-The narration says exactly what is shown at that moment (the same number, the same object).
-At most one intro scene and one closing/recap scene; every other scene delivers a beat.
+  from 1 to 5 with fruit", "a contract wife slowly melts a cold CEO", "a cat's funny morning routine").
+- "beats": the ordered story beats that deliver the promise, following the genre structure above, each beat one
+  or more scenes, with no filler. A story never jumps straight to its main event: it earns it.
+{teaching}
+The narration says exactly what is shown at that moment.
 One clear main action per scene (4-5 seconds is too short for more), described with concrete body movement.
 
 "bible" (English):
-- "character": the main character, 40-80 words — or, when the idea asks for several characters, a cast of 2-3,
-  each with a name and 30-50 words of clearly different traits (refer to them by name in the scenes) — written
-  once and never varied. Concrete, unambiguous traits:
-  species/type, age, body shape and size, fur/skin/hair colour and exact pattern, eye colour, one or two unique
-  markings, clothing/accessory with exact colour, pattern and where it is worn. Make it ORIGINAL and clearly
+- "character": the main character, 40-80 words — or, when the idea asks for several characters, a cast of 2-4,
+  each written as "Name: traits" with 30-50 words of clearly different traits (25-35 words each for a cast of 4;
+  refer to them by name in the scenes, and name everyone who is in view) — written
+  once and never varied. Concrete, unambiguous traits that make one face, the same in every clip:
+  species/type; for people their ethnicity or heritage look that fits the story's country (e.g. "Han Chinese",
+  "Javanese Indonesian") and a skin tone that matches it, exact age, height and build, face shape, eyebrows, eyes,
+  nose and lips, hair colour, length and style; for animals fur colour and exact pattern, eye colour; one or two
+  unique markings; the outfit with exact colours and where accessories are worn. Make it ORIGINAL and clearly
   different from famous copyrighted characters (e.g. Garfield, Disney/Pixar/DreamWorks characters).
   If the story has no single main character, describe the recurring subject instead.
-- "world": the ONE place the whole story happens in, 40-80 words: city/region and country, era, architecture,
-  building materials, colour palette, vehicles, vegetation, climate. No readable signs, labels or lettering anywhere:
-  generated text comes out garbled. Every scene stays inside
-  this world: if the story is in Jakarta, every street, shop, train and skyline must look like Jakarta, Indonesia
-  (local vehicles and vegetation) — never like another country. Describe only the general look of the
-  place; do NOT list story props or room-specific objects here (it is pasted into every shot, so a sink or a broom
-  named here would appear in every room). Props belong in the visual_prompt of the scenes that need them.
-- "style": one line that fixes the look of the whole video: the medium the user asked for (if they named none, choose
-  what suits the idea), the lens look, lighting approach, colour palette and grade, and surface texture (e.g. live
-  action: "documentary look on a 35mm lens, natural window light, muted warm grade, real skin texture, subtle film
-  grain"; animation: "stylized 3D animated feature look, soft global illumination, warm pastel grade, shallow depth
-  of field"). Never name studios, artists or franchises. No empty hype words ("masterpiece", "8K", "ultra realistic").
+- "world": what every place of the story shares, 30-60 words: city/region and country, era, architecture, building
+  materials, colour palette, vehicles, vegetation, climate. No readable signs, labels or lettering anywhere:
+  generated text comes out garbled. If the story is in Jakarta, every street, shop, train and skyline must look like
+  Jakarta, Indonesia — never like another country. Do NOT describe a single room here and do NOT list story props
+  (it is pasted into every shot, so a sink named here would appear in every room).
+- "locations": every place the scenes use, each written ONCE and pasted word for word into every scene set there,
+  so a room looks the same every time it appears: [{{"name": "<short unique name, e.g. Arga's office>", "look":
+  "<40-70 words: the fixed layout seen from the main camera side (what is on the left, the right and the back wall,
+  where the windows and the door are), the fixed furniture with colours and materials, the floor and walls, and its
+  light for each time of day it appears in (e.g. day: soft daylight from the tall windows on the left; night: warm
+  desk lamp on the right, city lights outside)>"}}]. Movable story props belong in the scenes, not here.
+- "style": one line that fixes the look of the whole video: the medium the user asked for (if they named none, use
+  the genre's look), the lens look, lighting approach, colour palette and grade, and surface texture. Never name
+  studios, artists or franchises. No empty hype words ("masterpiece", "8K", "ultra realistic").
 
 "scenes": each scene has
+- "location": the exact "name" of one of the bible locations.
 - "visual_prompt": English, 60-100 words, ONLY what is specific to this shot, in exactly this form, because each clip
   is generated without seeing the others and must be told everything it needs:
-  "<exact spot inside the world; shot size and lens feel; one camera behaviour with its speed (locked-off, slow
-  dolly, gentle handheld); the light and where it comes from>. START: <the first frame: where each person is, what
-  their hands hold, and every story object with its exact count and position>. ACTION: <one physical action told
-  from its first moment to its last (how the body moves and how much, e.g. "leans forward, lifts the cup with both
-  hands, sips, then smiles"), including small natural behaviour such as a glance or a breath, and what stays
-  untouched>. END: <the last frame, in the same terms as START>."
-  Counted objects: START says "exactly three large red apples in a row on the table"; ACTION brings
+  "<exact spot inside the location; shot size and lens feel; one camera behaviour with its speed (locked-off, slow
+  dolly, gentle handheld); the light, copied from the location's light for this time of day>. START: <the first
+  frame: where each person is, what their hands hold, and every story object with its exact count and position>.
+  ACTION: <one physical action told from its first moment to its last (how the body moves and how much, e.g. "leans
+  forward, lifts the cup with both hands, sips, then smiles"), including small natural behaviour such as a glance or
+  a breath, and what stays untouched>. END: <the last frame, in the same terms as START>."
+  Scenes in the same location at the same time of day use the same light words and keep everyone's outfit, unless
+  the story changes it. Keep each person on the same side of the frame within a sequence.
+{objects}
+  Vary shot sizes between sequences (wide to establish, then medium, then a close detail) so the edit has rhythm,
+  unless a rule above fixes the camera. Refer to the character as "the character" (or the cast by their names);
+  do NOT re-describe the character, the location, the world or the style (they are added automatically). Keep the
+  time of day and weather progressing logically from scene to scene. No on-screen text, captions, logos or watermarks.
+- "continues": true when this shot continues the previous one in the same place and moment (the app then starts
+  this clip from the last frame of the previous clip), false when the location or time changes. Group the story
+  into sequences of continuous shots per location; the first scene is always false. A continuing shot starts
+  exactly where the previous one ended: its START repeats the previous END word for word, and its first frame IS the
+  previous clip's last frame, so it keeps that shot size, camera angle and the characters' screen positions; the
+  framing may only change through camera movement during the shot (a slow push-in, a pan or arc toward the other
+  person). A cut to another angle (a close-up, a reverse, an over-the-shoulder) is a new shot with continues false. Steps of one lesson or song at the same spot, including the closing shot, which shows the objects exactly
+  as the last step left them, all stay continuous with a fixed camera ("the camera
+  stays still"): no close-ups, no zooms or push-ins and no view from the other side, which flip the room and push
+  the objects out of frame.
+  RULE: within one location and moment, every scene after the first one there continues (continues: true). A shot
+  that does not continue is drawn from text alone, so faces, clothes and the room change at every such cut. Reach
+  close-ups, inserts and reactions by moving the camera during a continuing shot (a slow push-in, an arc, a pan, a
+  person stepping closer), never by cutting. continues is false only when the location or the time changes, or to
+  refresh the angle after four continuing scenes in a row.
+- "narration": voice-over spoken during the scene, in {language}, as the genre's voice-over describes. At most
+  {words} words per scene ({wps} words per second of duration). May be empty for purely visual moments.
+- "duration": seconds, integer between {min_s} and {max_s}.
+Total duration should be close to {target} seconds (never above {limit}). Aspect ratio: {aspect}.
+Also write "music_prompt": an English prompt for an AI music generator (background score for this video) in the
+genre's music style: genre, mood, tempo in BPM, main instruments, "instrumental, no vocals", the exact total length
+of the video (e.g. "full length 3:00"), and a short structure that follows the story beats with timestamps (e.g.
+"0:00-0:20 calm intro, 0:20-1:30 rising tension, ... 2:45-3:00 gentle outro with a soft fade-out ending").
+If the idea asks for a song, lyrics, a sing-along or movements to music, the narration of each scene is the sung
+lyric for that scene instead of a voice-over: short rhythmic lines that carry the beat (the counting words, the
+names), a repeated catchy chorus line, and the visual_prompt shows the character doing exactly what the words
+say, moving on the beat. {song}
+The title must state the promise (e.g. "Ayo Berhitung 1 sampai 5 dengan Apel"), in {language}.
+Reply with JSON only, no prose, no markdown:
+{{"title": "...", "genre": "...", "concept": {{"promise": "...", "beats": ["..."]}}, {series_json}"music_prompt": "...",
+"bible": {{"character": "...", "world": "...", "locations": [{{"name": "...", "look": "..."}}], "style": "..."}},
+"scenes": [{{"location": "...", "visual_prompt": "...", "continues": false, "narration": "...", "duration": 5}}]}}"""
+
+# Videos that show counts or facts on screen (kids learning, explainers; ``auto`` may pick one).
+_TEACHING = """Make the promise VISIBLE in every scene, not only spoken: the visual_prompt names the exact objects and how many
+there are. For learning videos pick a clear, age-appropriate scope (e.g. counting 1-5, not 1-100) and teach it step
+by step with repetition: show it, say it, then recap it at the end. Show a count as a state of the scene, because
+video models render that reliably: exactly that many objects are on screen (counting 3 = exactly three apples on the
+table), and in a continuing shot the teacher or character adds just one more object. NEVER ask for a number of raised
+fingers, hand signs, or touching an object by its position ("the third from the left"): video models get these wrong
+and usually show an open waving hand. Keep counted objects few (at most 5), large, identical and clearly separated so
+the video model can render them; never rely on on-screen numbers or text. At most one intro scene and one
+closing/recap scene; every other scene delivers a beat."""
+
+_OBJECTS = """  Counted objects: START says "exactly three large red apples in a row on the table"; ACTION brings
   exactly one more from a named place and says the others do not move; END says "exactly four ...". The count in END must
   equal the count in START plus what ACTION adds. {counting} The hands then leave the objects alone until END
   while the characters keep moving naturally to the beat, so the action lasts to the last frame. The named place is a story object too:
@@ -96,46 +150,115 @@ One clear main action per scene (4-5 seconds is too short for more), described w
   frame and on the surface, for the final count (e.g. a long table with the row starting at its far left end, "the
   tabletop is bare"), and ACTION names the free spot for each new object, each one a hand's width from the one before. Describe that space only as bare surface: never name
   the objects that will fill it or their final count ("room for five apples"), because the video model draws every
-  object a shot names, right away. Vary shot sizes between sequences
-  (wide to establish, then medium, then a close detail) so the edit has rhythm, unless a rule below fixes the camera.
-  Refer to the character as "the character" (or
-  the cast by their names); do NOT re-describe the character, the world or the style (the bible is added automatically). Keep the time of day
-  and weather progressing logically from scene to scene. No on-screen text, captions, logos or watermarks.
-- "continues": true when this shot continues the previous one in the same place and moment (the app then starts
-  this clip from the last frame of the previous clip), false when the location or time changes. Group the story
-  into sequences of continuous shots per location; the first scene is always false. A continuing shot starts
-  exactly where the previous one ended: its START repeats the previous END word for word, so keep its shot size, camera position and the characters' screen
-  positions. Steps of one lesson or song at the same spot, including the closing shot, which shows the objects exactly
-  as the last step left them, all stay continuous with a fixed camera ("the camera
-  stays still"): no close-ups, no zooms or push-ins and no view from the other side, which flip the room and push
-  the objects out of frame.
-- "narration": voice-over spoken during the scene, in {language}. At most {words} words per scene
-  ({wps} words per second of duration). May be empty for purely visual moments.
-- "duration": seconds, integer between {min_s} and {max_s}.
-Total duration should be close to {target} seconds (never above {limit}). Aspect ratio: {aspect}.
-Also write "music_prompt": an English prompt for an AI music generator (background score for this video):
-genre, mood, tempo in BPM, main instruments, "instrumental, no vocals", the exact total length of the video
-(e.g. "full length 3:00"), and a short structure that follows the story with timestamps (e.g. "0:00-0:20 calm
-intro, 0:20-1:30 playful build, ... 2:45-3:00 gentle outro with a soft fade-out ending").
-If the idea asks for a song, lyrics, a sing-along or movements to music, the narration of each scene is the sung
-lyric for that scene instead of a voice-over: short rhythmic lines that carry the beat (the counting words, the
-names), a repeated catchy chorus line, and the visual_prompt shows the character doing exactly what the words
-say, moving on the beat. {song}
-The title must state the promise (e.g. "Ayo Berhitung 1 sampai 5 dengan Apel"), in {language}.
-Reply with JSON only, no prose, no markdown:
-{{"title": "...", "concept": {{"promise": "...", "beats": ["..."]}}, "music_prompt": "...",
-"bible": {{"character": "...", "world": "...", "style": "..."}},
-"scenes": [{{"visual_prompt": "...", "continues": false, "narration": "...", "duration": 5}}]}}"""
+  object a shot names, right away."""
 
 _EDIT = """You edit an existing video storyboard. Apply the user's instruction and return the COMPLETE
 updated storyboard in the same JSON format, including "concept" and "bible". Keep the concept's promise unless
 the instruction changes what the video is about. Keep unchanged scenes exactly as they are (same
-text and same "continues"), so only the scenes that really change get regenerated. Keep the bible word for word
-unless the instruction explicitly changes the character, the world or the style. Same rules as before:
-visual_prompt in English without re-describing the bible, narration in {language}, duration integer between
-{min_s} and {max_s}, JSON only."""
+text, same "location" and same "continues"), so only the scenes that really change get regenerated. Keep the bible
+word for word unless the instruction explicitly changes the character, a location, the world or the style. Same rules
+as before: visual_prompt in English without re-describing the bible, narration in {language}, duration integer
+between {min_s} and {max_s}, JSON only."""
 
-BIBLE_KEYS = ("character", "world", "style")
+BIBLE_KEYS = ("character", "world", "style", "locations")
+LOCATION_NAME_MAX = 80
+LOCATIONS_MAX = 4000  # all locations of a project, "Name: look" per line
+
+
+CHARACTER_MAX = 1600  # a cast of up to four; the clip prompt only carries the people a shot names
+_CAST_RE = re.compile(r"(?:^|(?<=[.\n])\s*)([A-Z][\w'\u2019-]+(?: [A-Z][\w'\u2019-]+){0,2}):\s")
+
+
+def cast_entries(character: str) -> list[tuple[str, str]]:
+    """``[(name, "Name: traits")]`` of a cast written as "Name: ..." entries;
+    empty for a single character written without a name."""
+    text = (character or "").strip()
+    found = list(_CAST_RE.finditer(text))
+    if len(found) < 2:
+        return []
+    out = []
+    for i, m in enumerate(found):
+        end = found[i + 1].start() if i + 1 < len(found) else len(text)
+        out.append((m.group(1), " ".join(text[m.start():end].split()).strip()))
+    return out
+
+
+def cast_for_shot(character: str, shot: str) -> str:
+    """The cast entries of the people a shot names (all of them when it names
+    nobody), so a clip is not told about people it must not show."""
+    entries = cast_entries(character)
+    named = [entry for name, entry in entries if re.search(rf"\b{re.escape(name.split()[0])}\b", shot or "")]
+    if not entries or not named:
+        return (character or "").strip()
+    return " ".join(e.rstrip(".") + "." for e in named).rstrip(".")
+
+
+def locations_text(raw) -> str:
+    """The bible's locations as stored and edited: one "Name: look" per line.
+    Accepts the planner's list of ``{"name", "look"}`` or text already in that form."""
+    if isinstance(raw, str):
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    elif isinstance(raw, list):
+        lines = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name = " ".join(str(item.get("name") or "").split())[:LOCATION_NAME_MAX].replace(":", " ")
+            look = " ".join(str(item.get("look") or item.get("description") or "").split())
+            if name and look:
+                lines.append(f"{name}: {look}")
+    else:
+        lines = []
+    return "\n".join(lines)[:LOCATIONS_MAX]
+
+
+def parse_locations(text: str) -> dict[str, tuple[str, str]]:
+    """``lower-case name → (name, look)`` from the stored locations text."""
+    out = {}
+    for line in (text or "").splitlines():
+        name, sep, look = line.partition(":")
+        if sep and name.strip() and look.strip():
+            out[name.strip().lower()] = (name.strip(), look.strip())
+    return out
+
+
+def location_look(options: dict, name: str) -> tuple[str, str] | None:
+    """The bible entry of a scene's location (``None``: unknown or no location)."""
+    key = (name or "").strip().lower()
+    return parse_locations(options.get("bible_locations") or "").get(key) if key else None
+
+
+def merge_locations(old: str, new: str) -> str:
+    """Locations kept word for word across episodes: entries already stored win,
+    places new to this episode are added."""
+    known = parse_locations(old)
+    lines = [line for line in (old or "").splitlines() if line.strip()]
+    for key, (name, look) in parse_locations(new).items():
+        if key not in known:
+            lines.append(f"{name}: {look}")
+    return "\n".join(lines)[:LOCATIONS_MAX]
+
+
+def series_outline(raw) -> dict:
+    """The season the planner wrote for a series: logline plus one entry per
+    episode (title, phase, summary, cliffhanger). Empty when there is none."""
+    if not isinstance(raw, dict):
+        return {}
+    episodes = []
+    for item in raw.get("episodes") if isinstance(raw.get("episodes"), list) else []:
+        if not isinstance(item, dict) or not str(item.get("summary") or "").strip():
+            continue
+        phase = str(item.get("phase") or "").strip().lower()
+        episodes.append({"title": str(item.get("title") or "").strip()[:120],
+                         "phase": phase if phase in genres.SEASON_PHASES else "",
+                         "summary": str(item.get("summary") or "").strip()[:600],
+                         "cliffhanger": str(item.get("cliffhanger") or "").strip()[:300]})
+    if not episodes:
+        return {}
+    return {"logline": str(raw.get("logline") or "").strip()[:400], "episodes": episodes[:SERIES_MAX_EPISODES]}
+
+
+SERIES_MAX_EPISODES = 30
 
 
 # Added to every clip: what separates a filmed shot from typical AI video.
@@ -151,6 +274,10 @@ SHOT_CRAFT = ("Professional production: one continuous take with no cuts, believ
               "the last placing no further object enters the frame, none is stacked unless the shot says so, and the "
               "objects stay exactly as they are until the last frame. Every object and container named in the shot "
               "stays in view in its place.")
+# Story genres place no counted objects: the same craft without the placing rules.
+SHOT_CRAFT_STORY = ("Professional production: one continuous take with no cuts, believable weight and timing in every "
+                    "movement, smooth motivated camera work, steady light and exposure, real restrained acting. Props "
+                    "stay where they are unless the action moves them, and the room keeps its layout.")
 ONE_AT_A_TIME = ("The objects are placed strictly one after another: each one is taken, set down at its spot and let "
                  "go, and the hands come back before the next one is taken. Never two objects in the hands or in the "
                  "air at once, and none appears without being carried in.")
@@ -368,9 +495,12 @@ def _bible_lines(options: dict) -> str:
                                 f"Setting: {world}." if world else "") if x)
 
 
-def start_frame_prompt(options: dict, visual_prompt: str) -> str:
+def start_frame_prompt(options: dict, visual_prompt: str, location: str = "") -> str:
     """Text-to-image prompt for the first frame of a shot that has no frame to start from."""
     shot = drop_future_objects((visual_prompt or "").strip())
+    place = location_look(options, location)
+    if place:
+        shot = f"{place[0]}: {place[1].rstrip('.')}. {shot}"
     start = _SHOT_RE.search(shot)
     head = shot.split("START:")[0].strip()
     state = start.group(0).replace("START:", "", 1).strip() if start else shot
@@ -580,6 +710,7 @@ PROMPT_LIMITS = (("seedance-2.5", 15000), ("seedance-2.0", 4000))
 # Drop order when a prompt is over the cap: the highest rank goes first. What the
 # seed image already shows goes before the general craft rules; rank 0 always stays.
 _DROP_PREVIOUS, _DROP_CAMERA, _DROP_CRAFT, _DROP_SONG_PLACING = 4, 3, 2, 1
+_DROP_CAST = 3  # the cast sentence repeats what the bible says; goes with the camera rule
 
 
 def prompt_limit(video_model: str) -> int | None:
@@ -588,21 +719,31 @@ def prompt_limit(video_model: str) -> int | None:
 
 
 def clip_prompt_parts(options: dict, visual_prompt: str, sung: str = "", seeded: bool = False,
-                      previous: str = "", correction: str = "", ends_on_image: bool = False) -> list[tuple[str, int]]:
+                      previous: str = "", correction: str = "", ends_on_image: bool = False,
+                      location: str = "") -> list[tuple[str, int]]:
     """The pieces of :func:`clip_prompt` with their drop rank (0 = always kept)."""
     style = (options.get("bible_style") or "").strip().rstrip(".")
-    character = (options.get("bible_character") or "").strip().rstrip(".")
-    world = (options.get("bible_world") or "").strip().rstrip(".")
     shot = drop_future_objects((visual_prompt or "").strip())
+    cast = cast_entries(options.get("bible_character") or "")
+    character = cast_for_shot(options.get("bible_character") or "", shot).strip().rstrip(".")
+    world = (options.get("bible_world") or "").strip().rstrip(".")
+    place = location_look(options, location)
     if not (style or character or world):
         return [(text, 0) for text in (shot, sung.strip()) if text]
     parts = []
     if style:
         parts.append((f"{style}.", 0))
     if character:
-        parts.append((f"Main character, identical in every shot: {character}.", 0))
+        label = "Characters, identical in every shot" if cast else "Main character, identical in every shot"
+        parts.append((f"{label}: {character}.", 0))
+        if cast:
+            # a cast: name each person once so the model never swaps or merges faces
+            parts.append(("Each named person keeps exactly this face, ethnicity, skin tone, hair, build and outfit "
+                          "in every shot; nobody else appears unless the shot names them.", _DROP_CAST))
     if world:
         parts.append((f"Setting: {world}.", 0))
+    if place:
+        parts.append((f"Place, the same every time it appears — {place[0]}: {place[1].rstrip('.')}.", 0))
     parts.append((f"Shot: {shot}", 0))
     if correction:
         parts.append((correction, 0))
@@ -627,7 +768,7 @@ def clip_prompt_parts(options: dict, visual_prompt: str, sung: str = "", seeded:
         parts.append((CAMERA_LOCK, _DROP_CAMERA))
     parts.append((SHOT_STABLE, 0))
     parts.append((REAL_TIME, 0))
-    parts.append((SHOT_CRAFT, _DROP_CRAFT))
+    parts.append((SHOT_CRAFT if counts_objects(options.get("genre")) else SHOT_CRAFT_STORY, _DROP_CRAFT))
     parts.append(("No on-screen text, captions or watermarks.", 0))
     return parts
 
@@ -655,14 +796,14 @@ def fit_prompt(parts: list[tuple[str, int]], limit: int | None) -> str:
 
 
 def clip_prompt(options: dict, visual_prompt: str, sung: str = "", seeded: bool = False, previous: str = "",
-                limit: int | None = None) -> str:
+                limit: int | None = None, location: str = "") -> str:
     """Final prompt for one clip: fixed bible + the shot (+ in song mode what is
     sung during it, + for a seeded clip the order to continue its image and,
     when the shot does not spell out its START, what the previous shot showed).
     Projects planned before the bible existed have empty bible fields and keep
     their prompt. ``limit`` (see :func:`prompt_limit`) keeps it within what the
     video model accepts."""
-    return fit_prompt(clip_prompt_parts(options, visual_prompt, sung, seeded, previous), limit)
+    return fit_prompt(clip_prompt_parts(options, visual_prompt, sung, seeded, previous, location=location), limit)
 
 
 _BPM_RE = re.compile(r"(\d{2,3})\s*BPM", re.I)
@@ -753,7 +894,14 @@ def count_steps(clip_seconds: int) -> int:
     return MAX_COUNT_STEPS if clip_seconds >= MANY_STEPS_FROM else 1
 
 
-def normalize(data: dict, *, clip_seconds: int, limit_seconds: int) -> dict:
+def counts_objects(genre_id: str | None) -> bool:
+    """Whether a genre's shots get the counted-object rules and checks (kids,
+    explainers, and ``auto`` / older projects that may count)."""
+    picked = genres.get(genre_id)
+    return picked is None or picked.teaching
+
+
+def normalize(data: dict, *, clip_seconds: int, limit_seconds: int, genre: str = "") -> dict:
     """Clamp durations, drop empty scenes, and stop before the preset limit."""
     min_s = min_clip_seconds(clip_seconds)
     scenes, total = [], 0.0
@@ -771,21 +919,28 @@ def normalize(data: dict, *, clip_seconds: int, limit_seconds: int) -> dict:
         if total + seconds > limit_seconds:
             break
         scenes.append({"visual_prompt": visual, "narration": str(raw.get("narration") or "").strip(),
-                       "duration": seconds, "continues": bool(scenes) and raw.get("continues") is True})
+                       "duration": seconds, "continues": bool(scenes) and raw.get("continues") is True,
+                       "location": str(raw.get("location") or "").strip()[:LOCATION_NAME_MAX]})
         total += seconds
     if not scenes:
         raise PlanError("storyboard kosong")
-    keep_sources(scenes)
+    if counts_objects(str(data.get("genre") or "").strip().lower() or genre):
+        keep_sources(scenes)  # a story's "lifts her eyes from the letter" is no object source
     link_shots(scenes)
     raw_bible = data.get("bible") if isinstance(data.get("bible"), dict) else {}
-    bible = {key: str(raw_bible.get(key) or "").strip()[:1200] for key in BIBLE_KEYS}
+    bible = {key: str(raw_bible.get(key) or "").strip()[:CHARACTER_MAX if key == "character" else 1200]
+             for key in BIBLE_KEYS if key != "locations"}
+    bible["locations"] = locations_text(raw_bible.get("locations"))
     raw_concept = data.get("concept") if isinstance(data.get("concept"), dict) else {}
     beats = raw_concept.get("beats") if isinstance(raw_concept.get("beats"), list) else []
     concept = {"promise": str(raw_concept.get("promise") or "").strip()[:300],
                "beats": [str(b).strip()[:200] for b in beats if str(b).strip()][:30]}
+    genre = str(data.get("genre") or "").strip().lower()
     return {"title": str(data.get("title") or "").strip()[:120], "scenes": scenes, "bible": bible,
             "concept": concept if concept["promise"] else {},
-            "music_prompt": str(data.get("music_prompt") or "").strip()[:2000]}
+            "music_prompt": str(data.get("music_prompt") or "").strip()[:2000],
+            "genre": genre if genres.get(genre) else "",
+            "series": series_outline(data.get("series"))}
 
 
 _SONG_MODE = ("This project is a music video with a sung song: write every narration as sung lyrics, and make the "
@@ -811,10 +966,62 @@ def _counting_rule(clip_seconds: int) -> str:
     return _ONE_STEP if steps == 1 else _MANY_STEPS.format(steps=steps)
 
 
-def _rules(language: str, clip_seconds: int, target: int, limit: int, aspect: str, song: bool = False) -> dict:
+def _series_block(genre_id: str, episode: dict | None) -> tuple[str, str]:
+    """(rules, JSON format piece) for a series episode; empty for a single video.
+
+    ``episode``: ``{"number": n, "of": total (0 = the planner decides), "outline":
+    the season written with episode 1}``."""
+    if not episode or not (genres.series_capable(genre_id) or genres.get(genre_id) is None):
+        return "", ""
+    number, total = int(episode.get("number") or 1), int(episode.get("of") or 0)
+    outline = episode.get("outline") or {}
+    if number <= 1 and not outline.get("episodes"):
+        if total == 1:
+            return "", ""
+        count = (f"of exactly {total} episodes" if total > 1
+                 else "— choose how many episodes the story needs, between 3 and 12")
+        rules = (f"SERIES: this video is EPISODE 1 of a series {count}. First write the whole season in \"series\": a "
+                 "logline and one entry per episode with \"title\" (in the narration language), \"phase\", "
+                 "\"summary\" (English, 2-3 sentences: what happens) and \"cliffhanger\" (English: the last image or "
+                 f"question). The season moves through these phases in order, each with at least one episode: "
+                 f"{genres.SEASON_PHASE_TEXT}; \"phase\" is one of {', '.join(genres.SEASON_PHASES)}. "
+                 f"{genres.EPISODE_SHAPE} Then plan the scenes of episode 1 ONLY, following its summary and ending on "
+                 "its cliffhanger. The bible covers the whole season: every recurring character and every location the "
+                 "season will use. The title is the series title plus \"Episode 1\" in the narration language.")
+        piece = ('"series": {"logline": "...", "episodes": [{"title": "...", "phase": "opening", "summary": "...", '
+                 '"cliffhanger": "..."}]}, ')
+        return rules, piece
+    episodes = outline.get("episodes") or []
+    total = total or len(episodes)
+    lines = []
+    for i, item in enumerate(episodes, start=1):
+        mark = "DONE" if i < number else "THIS EPISODE" if i == number else "later"
+        lines.append(f"{i}. [{mark}] ({item.get('phase') or '-'}) {item.get('title') or ''}: {item.get('summary') or ''}"
+                     + (f" Cliffhanger: {item['cliffhanger']}" if item.get("cliffhanger") else ""))
+    final = number >= total
+    rules = (f"SERIES: this video is EPISODE {number} of {total}. Logline: {outline.get('logline') or '-'}\n"
+             "Season outline:\n" + "\n".join(lines) + "\n"
+             f"{genres.EPISODE_SHAPE} Plan only THIS EPISODE, following its summary"
+             + (" and resolving the story." if final else " and ending on its cliffhanger.")
+             + " Open with a hook that picks up where the previous episode's cliffhanger left the viewer. The bible "
+             "in the request is FIXED: copy character, world, style and every location word for word into \"bible\"; "
+             "add a location only when this episode needs a place the season has not used yet. The title is the series "
+             f"title plus \"Episode {number}\" in the narration language.")
+    return rules, ""
+
+
+def _rules(language: str, clip_seconds: int, target: int, limit: int, aspect: str, song: bool = False,
+           genre: str = genres.DEFAULT, episode: dict | None = None) -> dict:
+    picked = genres.get(genre)
+    teaching = picked is None or picked.teaching
+    series, series_json = _series_block(genre, episode)
     return {
         "counting": _counting_rule(clip_seconds),
         "song": _SONG_MODE if song else "",
+        "genre": genres.block(genre),
+        "series": series, "series_json": series_json,
+        "teaching": _TEACHING if teaching else "",
+        "objects": _OBJECTS.format(counting=_counting_rule(clip_seconds)) if teaching else "",
         "language": language, "min_s": min_clip_seconds(clip_seconds), "max_s": clip_seconds,
         "words": int(clip_seconds * WORDS_PER_SECOND), "wps": WORDS_PER_SECOND,
         "target": target, "limit": limit, "aspect": aspect,
@@ -822,8 +1029,9 @@ def _rules(language: str, clip_seconds: int, target: int, limit: int, aspect: st
 
 
 _REPAIR = ("Convert your previous answer into the required JSON only — no prose, no markdown. "
-           'Format: {"title": "...", "bible": {"character": "...", "world": "...", "style": "..."}, '
-           '"scenes": [{"visual_prompt": "...", "continues": false, "narration": "...", "duration": 5}]}')
+           'Format: {"title": "...", "genre": "...", "bible": {"character": "...", "world": "...", '
+           '"locations": [{"name": "...", "look": "..."}], "style": "..."}, '
+           '"scenes": [{"location": "...", "visual_prompt": "...", "continues": false, "narration": "...", "duration": 5}]}')
 
 
 def _ask_json(client, model: str, instructions: str, request: str, temperature: float) -> dict:
@@ -834,12 +1042,17 @@ def _ask_json(client, model: str, instructions: str, request: str, temperature: 
     turn converts a prose reply into JSON before giving up.
     """
     messages = [{"role": "user", "content": instructions + "\n\n---\n\n" + request}]
-    reply = client.chat(model, messages, temperature=temperature)
+    reply = client.chat(model, messages, temperature=temperature, max_tokens=PLAN_MAX_TOKENS)
     try:
         return extract_json(reply)
     except PlanError:
         messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": _REPAIR}]
-        return extract_json(client.chat(model, messages, temperature=0.2))
+        return extract_json(client.chat(model, messages, temperature=0.2, max_tokens=PLAN_MAX_TOKENS))
+
+
+# A season outline plus a dozen detailed shots runs past 4k tokens (seen locally: a
+# 12k-character reply ended mid JSON and the storyboard was rejected).
+PLAN_MAX_TOKENS = 16000
 
 
 _FROM_SONG = """
@@ -852,19 +1065,24 @@ objects exact; a part with no words shows a matching instrumental moment. Copy e
 
 def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seconds: int, target_seconds: int,
                     limit_seconds: int, aspect: str, song: bool = False, lyrics: str = "",
-                    song_seconds: float | None = None) -> dict:
+                    song_seconds: float | None = None, genre: str = genres.DEFAULT,
+                    episode: dict | None = None, bible: dict | None = None) -> dict:
     """Scenes for an idea. With timed lyrics they follow the song: its lines decide
-    how many scenes there are, what each says and how long it lasts."""
+    how many scenes there are, what each says and how long it lasts. ``genre``
+    picks the story structure and direction; ``episode`` plans one episode of a
+    series (see :func:`_series_block`), with the series' fixed ``bible``."""
     total = song_seconds or target_seconds
     parts = lyric_parts(lyrics, total, clip_seconds) if lyrics else []
     request = "Video idea: " + prompt
+    if bible and any(bible.values()):
+        request += "\n\nFixed bible:\n" + json.dumps(bible, ensure_ascii=False)
     if parts:
         listed = "\n".join(f"{i + 1}. {_clock(start)}-{_clock(end)}: {words or '(instrumental)'}"
                            for i, (start, end, words) in enumerate(parts))
         request += _FROM_SONG.format(count=len(parts), parts=listed)
-    rules = _rules(language, clip_seconds, min(total, limit_seconds), limit_seconds, aspect, song)
+    rules = _rules(language, clip_seconds, min(total, limit_seconds), limit_seconds, aspect, song, genre, episode)
     data = _ask_json(client, model, _SYSTEM.format(**rules), request, temperature=0.7)
-    board = normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds)
+    board = normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
     if len(board["scenes"]) == len(parts):
         for scene, (start, end, words) in zip(board["scenes"], parts):
             scene["duration"], scene["narration"] = round(end - start, 3), words
@@ -872,13 +1090,14 @@ def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seco
 
 
 def edit_storyboard(client, model: str, *, storyboard: dict, instruction: str, language: str,
-                    clip_seconds: int, limit_seconds: int, aspect: str, song: bool = False) -> dict:
-    rules = _rules(language, clip_seconds, limit_seconds, limit_seconds, aspect, song)
+                    clip_seconds: int, limit_seconds: int, aspect: str, song: bool = False,
+                    genre: str = genres.DEFAULT) -> dict:
+    rules = _rules(language, clip_seconds, limit_seconds, limit_seconds, aspect, song, genre)
     instructions = _SYSTEM.format(**rules) + "\n\n" + _EDIT.format(**rules)
     request = ("Current storyboard:\n" + json.dumps(storyboard, ensure_ascii=False)
                + "\n\nInstruction: " + instruction)
     data = _ask_json(client, model, instructions, request, temperature=0.4)
-    return normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds)
+    return normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
 
 
 _MUSIC = """You write prompts for AI music generators (Gemini / Lyria, Suno, Udio).
@@ -889,8 +1108,12 @@ It must sit under a voice-over, so keep it uncluttered. {hint}
 Reply with JSON only: {{"music_prompt": "..."}}"""
 
 
-def music_prompt(client, model: str, *, title: str, scenes: list[dict], hint: str = "") -> str:
-    """Re-create only the music brief from the current storyboard."""
+def music_prompt(client, model: str, *, title: str, scenes: list[dict], hint: str = "", genre: str = "") -> str:
+    """Re-create only the music brief from the current storyboard, in the genre's
+    music style unless the user's hint says otherwise."""
+    picked = genres.get(genre)
+    if picked and picked.id != "music_video":
+        hint = f"{hint} (Genre: {picked.name}; its usual score: {picked.music}.)".strip()
     total = int(round(sum(float(s["duration"]) for s in scenes)))
     outline, cursor = [], 0.0
     for scene in scenes:
@@ -903,6 +1126,30 @@ def music_prompt(client, model: str, *, title: str, scenes: list[dict], hint: st
     if not prompt:
         raise PlanError("model tidak mengembalikan prompt musik")
     return prompt[:2000]
+
+
+_SEASON = """You are the showrunner of a vertical short-drama series. Write the season outline for the series below,
+whose episode 1 is already planned. {count} The season moves through these phases in order, each with at least one
+episode: {phases}. {shape}
+Each entry: "title" ({language}), "phase" (one of {phase_ids}), "summary" (English, 2-3 sentences: what happens) and
+"cliffhanger" (English: the last image or question). Episode 1 is the one described below. Keep the cast and places.
+Reply with JSON only: {{"series": {{"logline": "...", "episodes": [{{"title": "...", "phase": "opening", "summary": "...",
+"cliffhanger": "..."}}]}}}}"""
+
+
+def season_plan(client, model: str, *, idea: str, language: str, episodes: int, title: str,
+                concept: dict | None, bible: dict | None) -> dict:
+    """The season outline on its own, for when the storyboard call left it out
+    (seen locally: a long storyboard reply dropped the "series" block)."""
+    count = (f"Write exactly {episodes} episodes." if episodes > 1
+             else "Choose how many episodes the story needs, between 3 and 12.")
+    instructions = _SEASON.format(count=count, phases=genres.SEASON_PHASE_TEXT, shape=genres.EPISODE_SHAPE,
+                                  language=language, phase_ids=", ".join(genres.SEASON_PHASES))
+    request = (f"Series idea: {idea}\nEpisode 1: {title or '-'}\nEpisode 1 beats: "
+               + json.dumps((concept or {}).get("beats") or [], ensure_ascii=False)
+               + "\nCast and places: " + json.dumps(bible or {}, ensure_ascii=False))
+    data = _ask_json(client, model, instructions, request, temperature=0.6)
+    return series_outline(data.get("series") if isinstance(data.get("series"), dict) else data)
 
 
 _SONG = """You are a songwriter for short videos. Write an original song whose lyrics follow the video scene by scene.
@@ -1185,6 +1432,6 @@ def scene_prompt_sizes(options: dict, scenes: list[dict]) -> list[tuple[int, int
         seeded = continuity and i > 0 and (bool(scene.get("continues")) or not bible)
         parts = clip_prompt_parts(options, scene["visual_prompt"], sung=sung, seeded=seeded,
                                   previous=ordered[i - 1]["visual_prompt"] if i else "",
-                                  correction=scene.get("correction") or "")
+                                  correction=scene.get("correction") or "", location=scene.get("location") or "")
         sizes.append(prompt_sizes(parts))
     return sizes

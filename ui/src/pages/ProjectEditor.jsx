@@ -7,6 +7,7 @@ import MusicPanel from '../components/editor/MusicPanel.jsx';
 import Player from '../components/editor/Player.jsx';
 import SettingsPanel from '../components/editor/SettingsPanel.jsx';
 import Storyboard, { promptBudget } from '../components/editor/Storyboard.jsx';
+import SeriesCard from '../components/editor/SeriesCard.jsx';
 import SummaryCard from '../components/editor/SummaryCard.jsx';
 import BackupsCard from '../components/editor/BackupsCard.jsx';
 import { isActive, sceneState, totalSeconds } from '../components/editor/shared.js';
@@ -123,6 +124,7 @@ export default function ProjectEditor({ projectId }) {
   const [loadError, setLoadError] = React.useState('');
   const [profiles, setProfiles] = React.useState([]);
   const [presets, setPresets] = React.useState([]);
+  const [genres, setGenres] = React.useState([]);
   const [scenes, setScenes] = React.useState([]);
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -145,6 +147,7 @@ export default function ProjectEditor({ projectId }) {
     load();
     api.get('/profiles').then(setProfiles).catch(() => {});
     api.get('/presets').then(setPresets).catch(() => {});
+    api.get('/genres').then(setGenres).catch(() => {});
   }, [load]);
   React.useEffect(() => { if (project) setTitle(project.title); }, [project?.title]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -253,7 +256,8 @@ export default function ProjectEditor({ projectId }) {
     const old = project.scenes;
     const lost = old.filter((s, i) => sceneState(s) === 'done' && (!scenes[i]
       || scenes[i].visual_prompt !== s.visual_prompt || Math.abs(Number(scenes[i].duration) - Number(s.duration)) > 0.01
-      || Boolean(scenes[i].continues && i > 0) !== Boolean(s.continues))).length;
+      || Boolean(scenes[i].continues && i > 0) !== Boolean(s.continues)
+      || (scenes[i].location || '') !== (s.location || ''))).length;
     if (lost && !(await dialog.confirm({
       title: t('editor.saveStoryboardTitle'),
       body: <>{t('editor.saveStoryboardBody', { n: lost })}</>,
@@ -261,7 +265,7 @@ export default function ProjectEditor({ projectId }) {
     }))) return;
     setSaving(true);
     const body = { scenes: scenes.map((s, i) => ({ visual_prompt: s.visual_prompt, narration: s.narration || '',
-      duration: Number(s.duration), continues: i > 0 && Boolean(s.continues) })) };
+      duration: Number(s.duration), continues: i > 0 && Boolean(s.continues), location: (s.location || '').trim() })) };
     const result = await run(() => api.put(`/projects/${projectId}/scenes`, body));
     setSaving(false);
     if (result) {
@@ -413,6 +417,7 @@ export default function ProjectEditor({ projectId }) {
               onRecompose={() => run(() => api.post(`/projects/${projectId}/compose`), t('music.composing'))} />
           )}
           {!busy && hasFinal && <SummaryCard project={project} onSelectScene={selectScene} />}
+          <SeriesCard project={project} busy={busy} run={run} />
           <BackupsCard projectId={projectId} hasScenes={project.scenes.length > 0} busy={busy} version={backupsVersion}
             onRestored={(p) => { setDirty(false); setProject(p); setScenes(p.scenes.map((s) => ({ ...s }))); }} />
           {lastJob && !busy && lastJob.status === 'succeeded' && (
@@ -460,7 +465,7 @@ export default function ProjectEditor({ projectId }) {
             </div>
           )}
           {tab === 'settings' && (
-            <SettingsPanel project={project} profiles={profiles} presets={presets} busy={busy} run={run} onDelete={removeProject} />
+            <SettingsPanel project={project} profiles={profiles} presets={presets} genres={genres} busy={busy} run={run} onDelete={removeProject} />
           )}
         </div>
       </div>

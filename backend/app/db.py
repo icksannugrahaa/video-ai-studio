@@ -110,6 +110,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE scenes ADD COLUMN clip_attempts INTEGER")
     if "correction" not in columns:  # what the last take of this shot got wrong (fed to the next take)
         conn.execute("ALTER TABLE scenes ADD COLUMN correction TEXT")
+    if "location" not in columns:  # name of the bible location the shot is set in
+        conn.execute("ALTER TABLE scenes ADD COLUMN location TEXT NOT NULL DEFAULT ''")
     profile_columns = {row[1] for row in conn.execute("PRAGMA table_info(profiles)")}
     if "image_model" not in profile_columns:  # keyframes (start/end frame of a clip)
         conn.execute("ALTER TABLE profiles ADD COLUMN image_model TEXT NOT NULL DEFAULT ''")

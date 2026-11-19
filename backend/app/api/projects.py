@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app import backups
 from app.api.deps import current_user, services
-from app.pipeline import planner, presets
+from app.pipeline import genres, planner, presets
 from app.providers import ProviderError
 
 router = APIRouter()
@@ -33,9 +33,12 @@ class Options(BaseModel):
     music_prompt: str | None = Field(default=None, max_length=6000)
     music_style: str | None = Field(default=None, pattern="^(instrumental|song)$")
     lyrics: str | None = Field(default=None, max_length=6000)
-    bible_character: str | None = Field(default=None, max_length=1200)
+    bible_character: str | None = Field(default=None, max_length=planner.CHARACTER_MAX)
     bible_world: str | None = Field(default=None, max_length=1200)
     bible_style: str | None = Field(default=None, max_length=600)
+    bible_locations: str | None = Field(default=None, max_length=planner.LOCATIONS_MAX)
+    genre: str | None = Field(default=None, pattern="^(" + "|".join([genres.DEFAULT, *genres.GENRES]) + ")$")
+    episodes: int | None = Field(default=None, ge=0, le=planner.SERIES_MAX_EPISODES)
     transition: float | None = Field(default=None, ge=0, le=1.5)
     parallel_clips: bool | None = None
 
@@ -65,6 +68,7 @@ class SceneBody(BaseModel):
     narration: str = Field(default="", max_length=2000)
     duration: float = Field(ge=1, le=30)
     continues: bool = False  # starts from the previous clip's last frame (same place & moment)
+    location: str = Field(default="", max_length=planner.LOCATION_NAME_MAX)  # bible location the shot is set in
 
 
 class ScenesBody(BaseModel):
@@ -101,6 +105,8 @@ def _validate(svc, user: dict, data: dict) -> dict:
         raise HTTPException(400, "profil tidak ditemukan")
     if data.get("options") is not None:
         data["options"] = {k: v for k, v in data["options"].items() if v is not None}
+        if "transition" in data["options"]:
+            data["options"]["transition_set"] = True  # the genre's default no longer applies
     return data
 
 
@@ -206,11 +212,62 @@ def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
     return out
 
 
+@router.get("/genres")
+def list_genres():
+    """Genre templates (labels live in the UI): whether one can be a series and its default transition."""
+    return genres.public_list()
+
+
 @router.post("/projects")
 def create_project(body: ProjectBody, user: dict = Depends(current_user), svc=Depends(services)):
     data = _validate(svc, user, body.model_dump())
+    options = data.get("options") or {}
+    picked = genres.get(options.get("genre"))
+    if picked and "transition" not in options:
+        options["transition"] = picked.transition
+    if picked and picked.id == "music_video" and "music_style" not in options:
+        options["music_style"] = "song"  # the scenes follow a sung song
+    if not genres.series_capable(options.get("genre")) and options.get("genre") not in (None, genres.DEFAULT):
+        options["episodes"] = 1
+    data["options"] = options
     project_id = svc.repo.create_project(user["id"], data)
     return _detail(svc, user, svc.repo.project(user["id"], project_id))
+
+
+# Carried from one episode to the next: the series' look, cast, places and the render switches.
+_EPISODE_KEEP = ("continuity", "burn_subtitles", "keep_clip_audio", "music_volume", "voice", "music_mode",
+                 "music_style", "bible_character", "bible_world", "bible_style", "bible_locations", "genre",
+                 "episodes", "series_outline", "transition", "transition_set", "parallel_clips")
+
+
+@router.post("/projects/{project_id}/next-episode")
+def next_episode(project_id: int, user: dict = Depends(current_user), svc=Depends(services)):
+    """Create the series' next episode as a new project with the same cast, places
+    and look, and queue its storyboard."""
+    project = _project(svc, user, project_id)
+    opts = project["options"]
+    outline = opts.get("series_outline") or {}
+    number = int(opts.get("episode") or 1)
+    total = len(outline.get("episodes") or [])
+    if not total:
+        raise HTTPException(400, "project ini bukan series — buat storyboard episode 1 dulu")
+    if number >= total:
+        raise HTTPException(400, "ini sudah episode terakhir")
+    series_id = opts.get("series_id") or project["id"]
+    for other in svc.repo.projects(user["id"]):  # never two projects for the same episode
+        o = other["options"]
+        if (o.get("series_id") or other["id"]) == series_id and int(o.get("episode") or 1) == number + 1:
+            return _detail(svc, user, other)
+    options = {k: opts[k] for k in _EPISODE_KEEP if k in opts}
+    options.update(episode=number + 1, series_id=series_id)
+    new_id = svc.repo.create_project(user["id"], {
+        "title": "", "prompt": project["prompt"], "preset": project["preset"],
+        "target_seconds": project["target_seconds"], "language": project["language"],
+        "profile_id": project["profile_id"], "options": options})
+    new = svc.repo.project(user["id"], new_id)
+    if new["profile_id"]:
+        _queue(svc, user, new, "plan")
+    return _detail(svc, user, svc.repo.project(user["id"], new_id))
 
 
 @router.get("/projects/{project_id}")

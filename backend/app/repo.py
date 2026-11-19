@@ -25,7 +25,14 @@ DEFAULT_OPTIONS = {
     "bible_character": "",
     "bible_world": "",
     "bible_style": "",
+    "bible_locations": "",       # "Name: look" per line; pasted into every scene set in that place
+    "genre": "auto",             # story structure / direction template (pipeline/genres.py)
+    "episodes": 1,               # 1 = one video; >1 = a series of that many episodes; 0 = the planner decides
+    "episode": 1,                # this project's episode number in its series
+    "series_id": None,           # project id of the series' first episode
+    "series_outline": {},        # season written with episode 1: logline + episodes
     "transition": 0.5,           # crossfade seconds between scenes that change place (0 = hard cut)
+    "transition_set": False,     # the user picked the transition (else the genre's default is used)
     "parallel_clips": False,     # independent chains generate side by side (up to SAV_CLIP_CONCURRENCY)
 }
 
@@ -183,9 +190,10 @@ class Repo:
             for idx, scene in enumerate(new_scenes):
                 prev = old.get(idx)
                 continues = bool(scene.get("continues")) and idx > 0
+                location = str(scene.get("location") or "").strip()
                 same_visual = bool(prev) and prev["visual_prompt"] == scene["visual_prompt"] \
                     and abs(float(prev["duration"]) - float(scene["duration"])) < 0.01 \
-                    and bool(prev.get("continues")) == continues
+                    and bool(prev.get("continues")) == continues and (prev.get("location") or "") == location
                 same_narration = bool(prev) and prev["narration"] == scene["narration"]
                 if not same_visual:
                     changed_visual.append(idx)
@@ -193,13 +201,14 @@ class Repo:
                     changed_narration.append(idx)
                 if prev is None:
                     conn.execute(
-                        "INSERT INTO scenes(project_id, idx, visual_prompt, narration, duration, continues) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (project_id, idx, scene["visual_prompt"], scene["narration"], scene["duration"], int(continues)),
+                        "INSERT INTO scenes(project_id, idx, visual_prompt, narration, duration, continues, location) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (project_id, idx, scene["visual_prompt"], scene["narration"], scene["duration"], int(continues),
+                         location),
                     )
                     continue
                 conn.execute(
-                    "UPDATE scenes SET visual_prompt = ?, narration = ?, duration = ?, continues = ?, "
+                    "UPDATE scenes SET visual_prompt = ?, narration = ?, duration = ?, continues = ?, location = ?, "
                     "version = CASE WHEN ? THEN version ELSE version + 1 END, "
                     "clip_status = CASE WHEN ? THEN clip_status ELSE 'pending' END, "
                     "clip_error = CASE WHEN ? THEN clip_error ELSE NULL END, "
@@ -207,7 +216,8 @@ class Repo:
                     "narration_json = CASE WHEN ? THEN narration_json ELSE NULL END, "
                     "correction = CASE WHEN ? THEN correction ELSE NULL END "
                     "WHERE id = ?",
-                    (scene["visual_prompt"], scene["narration"], scene["duration"], int(continues), same_visual, same_visual,
+                    (scene["visual_prompt"], scene["narration"], scene["duration"], int(continues), location,
+                     same_visual, same_visual,
                      same_visual, same_narration, same_narration, same_visual, prev["id"]),
                 )
         return {"changed_visual": changed_visual, "changed_narration": changed_narration}
@@ -215,7 +225,7 @@ class Repo:
     # ── backups (raw rows, restored as they were) ─────────────────────────
     SCENE_COLUMNS = ("idx", "visual_prompt", "narration", "duration", "version", "clip_status", "clip_file",
                      "clip_error", "clip_version", "narration_file", "narration_json", "continues",
-                     "clip_gen_seconds", "clip_attempts", "correction")
+                     "clip_gen_seconds", "clip_attempts", "correction", "location")
 
     def raw_scenes(self, project_id: int) -> list[dict]:
         rows = self.db.all("SELECT * FROM scenes WHERE project_id = ? ORDER BY idx", (project_id,))

@@ -36,7 +36,12 @@ const BIBLE_FIELDS = [
   ['bible_character', 'sb.character', 'sb.characterHint', 4],
   ['bible_world', 'sb.world', 'sb.worldHint', 3],
   ['bible_style', 'sb.style', 'sb.styleHint', 2],
+  ['bible_locations', 'sb.locations', 'sb.locationsHint', 5],
 ];
+
+// "Name: look" per line → the names, for the scene's location picker.
+export const locationNames = (text) => (text || '').split('\n')
+  .map((line) => line.split(':')[0].trim()).filter((name, i, all) => name && all.indexOf(name) === i);
 
 function BibleCard({ project, busy, run }) {
   const t = useT();
@@ -117,6 +122,7 @@ function SceneCard({ scene, index, count, start, project, open, selected, busy, 
           {clip ? <video src={`${clip}#t=0.5`} muted preload="metadata" /> : <Icon name={state === 'running' ? 'loader' : 'film'} className={state === 'running' ? 'spin' : ''} />}
         </div>
         <div className="scene-summary">
+          {scene.location && <div className="faint small ellipsis"><Icon name="pin" size={11} /> {scene.location}</div>}
           <div className="v ellipsis">{scene.visual_prompt || <span className="faint">{t('sb.emptyVisual')}</span>}</div>
           <div className="n ellipsis">{scene.narration || <span className="faint">{t('sb.noNarration')}</span>}</div>
         </div>
@@ -165,6 +171,10 @@ function SceneCard({ scene, index, count, start, project, open, selected, busy, 
           </label>
           <label className="field"><span>{t('sb.narrationLabel')} <span className="hint">— {t('sb.narrationHint')}</span></span>
             <textarea rows={2} value={scene.narration || ''} onChange={(e) => onChange('narration', e.target.value)} />
+          </label>
+          <label className="field"><span>{t('sb.locationLabel')} <span className="hint">— {t('sb.locationHint')}</span></span>
+            <input list="sav-locations" value={scene.location || ''} placeholder={t('sb.locationNone')}
+              onChange={(e) => onChange('location', e.target.value)} />
           </label>
           {index > 0 && (
             <Switch checked={scene.continues} onChange={(v) => onChange('continues', v)} label={t('sb.continuesLabel')}
@@ -249,6 +259,7 @@ export default function Storyboard({ project, scenes, setScenes, dirty, setDirty
       </div>
 
       <BibleCard project={project} busy={busy} run={run} />
+      <datalist id="sav-locations">{locationNames(project.options.bible_locations).map((n) => <option key={n} value={n} />)}</datalist>
       <Timeline scenes={scenes} selected={selected} onSelect={onSelect} />
 
       <div className="scenes">
