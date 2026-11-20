@@ -128,7 +128,10 @@ closing/recap scene; every other scene delivers a beat."""
 
 _OBJECTS = """  Counted objects: START says "exactly three large red apples in a row on the table"; ACTION brings
   exactly one more from a named place and says the others do not move; END says "exactly four ...". The count in END must
-  equal the count in START plus what ACTION adds. {counting} The hands then leave the objects alone until END
+  equal the count in START plus what ACTION adds. {counting} Each object is set down gently and stays perfectly still
+  where it is put: never rolled, bounced, tossed, juggled or made to jump (round objects such as balls roll and
+  multiply on screen); prefer objects that cannot roll (apples, blocks, stars) unless the user names the object, and
+  then say it "rests still". The hands then leave the objects alone until END
   while the characters keep moving naturally to the beat, so the action lasts to the last frame. The named place is a story object too:
   an open, low, solid container (e.g. "a low open woven basket") in which the objects it holds lie side by side in ONE
   layer, every one of them fully visible from the camera, never heaped; never a wire or see-through basket, a deep
@@ -271,8 +274,8 @@ REAL_TIME = ("Everything moves at natural real-time speed with lively timing: ne
 SHOT_CRAFT = ("Professional production: one continuous take with no cuts, believable weight and timing in every "
               "movement, smooth motivated camera work, steady light and exposure. Each object the action adds is brought in and placed once, "
               "never repeated, exactly at the spot the action names; a row only grows on the side the action says. After "
-              "the last placing no further object enters the frame, none is stacked unless the shot says so, and the "
-              "objects stay exactly as they are until the last frame. Every object and container named in the shot "
+              "the last placing no further object enters the frame, none is stacked unless the shot says so, none "
+              "rolls, bounces or slides after it is set down, and the objects stay exactly as they are until the last frame. Every object and container named in the shot "
               "stays in view in its place.")
 # Story genres place no counted objects: the same craft without the placing rules.
 SHOT_CRAFT_STORY = ("Professional production: one continuous take with no cuts, believable weight and timing in every "
@@ -309,7 +312,8 @@ _END_RE = re.compile(r"\bEND:\s*(.*)$", re.S)
 
 _ACTION_RE = re.compile(r"\bACTION:\s*(.*?)\s*(?=\bEND:)", re.S)
 _SOURCE_RE = re.compile(r"\b(?:lifts?|takes?|picks?|pulls?|grabs?|brings?|draws?)\b[^.;]*?\bfrom (?:(?:a|an|the) )?"
-                        r"([a-z][a-z -]*?)( (?:at|on|in|beside|near|by|under|behind) [^,;.]+)?(?=[,;.]|$)", re.I)
+                        r"(?:same )?([a-z][a-z -]*?)( (?:at|on|in|beside|near|by|under|behind) [^,;.]+?)?"
+                        r"(?=\s+(?:and|then|while|before|after|as|into|onto|to|with|using)\b|[,;.]|$)", re.I)
 
 
 _FUTURE_ROOM_RE = re.compile(
@@ -357,11 +361,15 @@ def keep_sources(scenes: list[dict]) -> None:
 
 
 _NUMBERS = {w: i + 1 for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split())}
-_COUNT_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r") (?:[a-z-]+ )*?([a-z]+s)\b", re.I)
+# verbs that follow a singular object ("one balloon rests still"), never the counted noun
+_STATE_VERBS = r"(?:rests|sits|stands|lies|stays|remains|is|was|has|hangs|floats|waits|looks)"
+_COUNT_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r") (?:(?!" + _STATE_VERBS + r"\b)[a-z-]+ ){0,4}?"
+                       r"(?!" + _STATE_VERBS + r"\b)([a-z]+s)\b", re.I)
 _KEPT_RE = re.compile(r"\bThe ([a-z][a-z -]*?)(?: (?:at|on|in|beside|near|by|under|behind) [^;.]*?)? stays in clear view", re.I)
 _LEFT_IN_RE = re.compile(r"\bexactly \w+(?: more)? in (?:(?:a|an|the) )?(?:[a-z-]+ )*?([a-z]+)\b"
                          r"(?=\s+(?:at|on|in|beside|near|by|under|behind|front|rear|back|left|right)\b|[,;.]|$)"
-                         r"|\b(?!(?:is|are|now|stays|remains|left|sits|lies|stands|be|hands?|arms?|palms?|mouths?)\b)([a-z]+) empty\b", re.I)
+                         r"|\b(?!(?:is|are|now|stays|remains|left|sits|lies|stands|be|hands?|arms?|palms?|mouths?|completely|"
+                         r"totally|fully|entirely|almost|still|already|nearly|quite)\b)([a-z]+) empty\b", re.I)
 
 
 _IN_CONTAINER_RE = re.compile(r"\s+(?:in|inside|within)\s+(?:(?:a|an|the)\s+)?"
@@ -373,7 +381,8 @@ _CONTAINER_NAME_RE = re.compile(r"\s+(?:in|inside|within)\s+(?:(?:a|an|the)\s+)?
 
 
 _ONE_RE = re.compile(r"\bexactly (?:one|1|a single) (?:[a-z-]+ ){0,3}?([a-z]+[^s\W])\b"
-                     r"(?=\s+(?:on|in|at|beside|near|by|under|behind|to|lies|sits|stands)\b|\s*[,;.]|\s*$)", re.I)
+                     r"(?=\s+(?:on|in|at|beside|near|by|under|behind|to|lies|sits|stands|rests|stays|remains|hangs)\b"
+                     r"|\s*[,;.]|\s*$)", re.I)
 
 
 _HELD_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r")(?: more)? in (?:(?:a|an|the) )?(?:[a-z-]+ )*?([a-z]+)\b"
@@ -894,6 +903,43 @@ def count_steps(clip_seconds: int) -> int:
     return MAX_COUNT_STEPS if clip_seconds >= MANY_STEPS_FROM else 1
 
 
+_EXTRA_SECTION_RE = re.compile(r"\b(CAMERA|LIGHTING|LIGHT|LENS):\s*(.*?)(?:\.(?=\s|$)|(?=\s*\b(?:START|ACTION|END|CAMERA|"
+                               r"LIGHTING|LIGHT|LENS):)|$)", re.S)
+
+
+def tidy_sections(prompt: str) -> str:
+    """Some chat models add "CAMERA: ... LIGHTING: ..." sections after START or END
+    (seen locally with muse-web). Inside START/END they are copied into every
+    continuing shot and hide the camera rule; they belong in the head, once."""
+    text = (prompt or "").strip()
+    if "START:" not in text or not _EXTRA_SECTION_RE.search(text.split("START:", 1)[1]):
+        return text
+    head, rest = text.split("START:", 1)
+    extras: list[str] = []
+    for m in _EXTRA_SECTION_RE.finditer(rest):
+        piece = m.group(2).strip().rstrip(".")
+        if piece and piece not in extras:
+            extras.append(piece)
+    rest = _EXTRA_SECTION_RE.sub("", rest)
+    rest = re.sub(r"\s{2,}", " ", rest).strip()
+    head = ". ".join(x for x in [head.strip().rstrip("."), *extras] if x).strip()
+    return (f"{head}. " if head else "") + "START: " + rest
+
+
+def overfull_scenes(scenes: list[dict], clip_seconds: int) -> list[int]:
+    """Indexes of shots whose row grows by more counted objects than one clip may
+    place (:func:`count_steps`)."""
+    most, out = count_steps(clip_seconds), []
+    for i, scene in enumerate(scenes):
+        end, start = end_checks(scene["visual_prompt"]), start_checks(scene["visual_prompt"])
+        if not (end and end.get("count")):
+            continue
+        first = start["count"] if start and start.get("count") and start.get("noun") == end["noun"] else 0
+        if end["count"] - first > most:
+            out.append(i)
+    return out
+
+
 def counts_objects(genre_id: str | None) -> bool:
     """Whether a genre's shots get the counted-object rules and checks (kids,
     explainers, and ``auto`` / older projects that may count)."""
@@ -918,6 +964,7 @@ def normalize(data: dict, *, clip_seconds: int, limit_seconds: int, genre: str =
         seconds = float(max(min_s, min(clip_seconds, round(seconds))))
         if total + seconds > limit_seconds:
             break
+        visual = tidy_sections(visual)
         scenes.append({"visual_prompt": visual, "narration": str(raw.get("narration") or "").strip(),
                        "duration": seconds, "continues": bool(scenes) and raw.get("continues") is True,
                        "location": str(raw.get("location") or "").strip()[:LOCATION_NAME_MAX]})
@@ -1083,6 +1130,22 @@ def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seco
     rules = _rules(language, clip_seconds, min(total, limit_seconds), limit_seconds, aspect, song, genre, episode)
     data = _ask_json(client, model, _SYSTEM.format(**rules), request, temperature=0.7)
     board = normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
+    crowded = overfull_scenes(board["scenes"], clip_seconds) if not parts and counts_objects(board["genre"] or genre) else []
+    if crowded:
+        # seen locally: five placings in one 9 s clip came out with balls doubled and lost
+        most = count_steps(clip_seconds)
+        fix = (f"Scenes {', '.join(str(i + 1) for i in crowded)} place more than {most} counted object"
+               f"{'s' if most > 1 else ''} in one shot. Split each of them into continuing shots of at most {most} "
+               "placing(s), keep every other scene and the bible as they are, and return the COMPLETE storyboard JSON.")
+        try:
+            fixed = normalize(_ask_json(client, model, _SYSTEM.format(**rules),
+                                        request + "\n\nYour storyboard:\n" + json.dumps(data, ensure_ascii=False)
+                                        + "\n\n" + fix, temperature=0.4),
+                              clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
+            if len(overfull_scenes(fixed["scenes"], clip_seconds)) < len(crowded):
+                board = {**fixed, "series": fixed["series"] or board["series"]}
+        except PlanError:
+            pass
     if len(board["scenes"]) == len(parts):
         for scene, (start, end, words) in zip(board["scenes"], parts):
             scene["duration"], scene["narration"] = round(end - start, 3), words
@@ -1159,7 +1222,8 @@ Every lyric line has "t": the second (from 0) it starts, placed inside the time 
 at least 2.5 seconds apart, lines short and singable (max 9 words), with rhymes. Each scene's first line starts
 at that scene's start second, so picture and words change together. Build each scene's lines from its text below
 (when it is already a lyric, keep it nearly word for word) and keep the learning content exact: the same numbers,
-names and objects at the same moment the scene shows them. Leave the last 5-8 seconds for an instrumental outro,
+names and objects at the same moment the scene shows them. Counting songs: every number gets its own line, in order (never two numbers on one line such as "dua tiga"), each counting line at least {{pace}} seconds after the one before, so one object can be set down per line; the counting starts by second 8 so every number fits before the outro; the words never make the counted objects move by themselves (no jumping, rolling, bouncing or flying objects).
+Leave the last 5-8 seconds for an instrumental outro,
 unless the video is shorter than 40 seconds (then at most 2-3 seconds). {hint}
 "style": English music style for the generator (genre, mood, tempo BPM, instruments).
 "vocal": English vocal description (e.g. "cheerful young female vocal").
@@ -1170,7 +1234,7 @@ _SONG_FIRST = """You are a songwriter for short videos. Write an original song f
 later be cut to this song. Lyrics language: {language}. Total length {length} ({total} seconds). Group the lines into
 sections (e.g. Intro (instrumental), Verse, Chorus, Outro). The chorus may repeat. Every lyric line has "t": the second
 (from 0) it starts, at least 2.5 seconds apart, lines short and singable (max 9 words), with rhymes. Each line names
-something that can be shown on screen, and keeps learning content exact and in order. Leave the last 5-8 seconds for
+something that can be shown on screen, and keeps learning content exact and in order. Counting songs: every number gets its own line, in order (never two numbers on one line such as "dua tiga"), each counting line at least {{pace}} seconds after the one before, so one object can be set down per line; the counting starts by second 8 so every number fits before the outro; the words never make the counted objects move by themselves (no jumping, rolling, bouncing or flying objects). Leave the last 5-8 seconds for
 an instrumental outro, unless the song is shorter than 40 seconds (then at most 2-3 seconds). {hint}
 "style": English music style for the generator (genre, mood, tempo BPM, instruments).
 "vocal": English vocal description (e.g. "cheerful young female vocal").
@@ -1198,19 +1262,86 @@ def song_plan(client, model: str, *, title: str, scenes: list[dict], language: s
         end = cursor + float(scene["duration"])
         outline.append(f"{cursor:.0f}-{end:.0f}s: {scene.get('narration') or scene['visual_prompt'][:160]}")
         cursor = end
-    instructions = _SONG.format(language=language, length=_clock(total), total=total,
+    instructions = _SONG.format(language=language, length=_clock(total), total=total, pace=COUNT_PACE,
                                 hint=("Extra direction from the user: " + hint) if hint else "")
     data = _ask_json(client, model, instructions, f"Video title: {title or '-'}\nScenes:\n" + "\n".join(outline),
                      temperature=0.8)
     return _song_result(data, total)
 
 
+COUNT_PACE = 3  # seconds per sung counting step: one take-and-place movement plus a beat to see it
+_COUNT_RANGE_RE = re.compile(r"\b(\d{1,2}|" + "|".join(
+    "satu dua tiga empat lima enam tujuh delapan sembilan sepuluh one two three four five six seven eight nine "
+    "ten".split()) + r")\s*(?:-|–|—|sampai|hingga|ke|to|until|through)\s*(\d{1,2}|" + "|".join(
+    "dua tiga empat lima enam tujuh delapan sembilan sepuluh two three four five six seven eight nine ten".split())
+    + r")\b", re.I)
+_WORD_VALUES = {w: i for i, w in enumerate("nol satu dua tiga empat lima enam tujuh delapan sembilan sepuluh".split())}
+_WORD_VALUES.update({w: i for i, w in enumerate("zero one two three four five six seven eight nine ten".split())})
+
+
+def counting_seconds(idea: str) -> int:
+    """Shortest song that can count the range an idea asks for ("1 - 10", "satu
+    sampai sepuluh") at :data:`COUNT_PACE` plus an intro and an outro; 0 when the
+    idea counts nothing. Seen locally: 1-10 squeezed into 15 s of a 30 s song put
+    two numbers on each line and five placings into one clip."""
+    found = counting_range(idea)
+    if not found:
+        return 0
+    low, high = found
+    steps = high - low + (1 if low > 0 else 0)
+    return steps * COUNT_PACE + 12 if 2 <= steps <= 20 else 0
+
+
 def song_from_idea(client, model: str, *, idea: str, language: str, seconds: int, hint: str = "") -> dict:
     """Lyrics + song prompt written before any scene exists (same result as
     :func:`song_plan`), for the flow where the scenes follow the song."""
-    instructions = _SONG_FIRST.format(language=language, length=_clock(seconds), total=seconds,
+    seconds = max(seconds, counting_seconds(idea))
+    instructions = _SONG_FIRST.format(language=language, length=_clock(seconds), total=seconds, pace=COUNT_PACE,
                                       hint=("Extra direction from the user: " + hint) if hint else "")
-    return _song_result(_ask_json(client, model, instructions, "Video idea: " + idea, temperature=0.8), seconds)
+    request = "Video idea: " + idea
+    song = _song_result(_ask_json(client, model, instructions, request, temperature=0.8), seconds)
+    want = counting_range(idea)
+    crowded = crowded_counting(song["lyrics"], seconds, want)
+    if crowded:  # one more try with the problem named; the first song is kept if it is no better
+        retry = _song_result(_ask_json(client, model, instructions, f"{request}\n\nYour previous lyrics:\n"
+                                       f"{song['lyrics']}\n\nFix this and write the song again: {crowded}",
+                                       temperature=0.6), seconds)
+        left = crowded_counting(retry["lyrics"], seconds, want)
+        if not left or ("never sung" not in left and len(left) < len(crowded)):
+            song = retry
+    return song
+
+
+def counting_range(idea: str) -> tuple[int, int] | None:
+    """(first, last) number of the range an idea counts ("1 - 10" → (1, 10))."""
+    found = _COUNT_RANGE_RE.search(idea or "")
+    if not found:
+        return None
+    low, high = (int(v) if v.isdigit() else _WORD_VALUES[v.lower()] for v in found.groups())
+    return (low, high) if low < high else None
+
+
+def crowded_counting(lyrics: str, total: float, want: tuple[int, int] | None = None) -> str:
+    """What makes a counting song too fast to film ("" when nothing): two counting
+    numbers sung closer than :data:`COUNT_PACE` (also two on one line), a count
+    sung in the last seconds where no object can be set down any more, or (with
+    ``want``) a number of the asked range that is never sung."""
+    steps = [t for t, _ in step_lines(lyrics)]
+    close = [(a, b) for a, b in zip(steps, steps[1:]) if b - a < COUNT_PACE - 0.5]
+    late = [t for t in steps if t > total - AFTER_LAST_STEP]
+    problems = []
+    if want:
+        sung = {int(w) if w.isdigit() else _NUMBER_VALUES[w.lower()]
+                for _, text in _timed_lines(lyrics) for w in _SUNG_NUMBER_RE.findall(text or "")}
+        missing = [n for n in range(max(1, want[0]), want[1] + 1) if n not in sung]
+        if missing:
+            problems.append(f"the count must reach {want[1]}: numbers {missing} are never sung")
+    if close:
+        problems.append(f"{len(close)} counting number(s) follow the previous one by less than {COUNT_PACE} seconds "
+                        "(one number per line, each line its own placing)")
+    if late:
+        problems.append("the last number is sung too close to the end; start counting earlier")
+    return "; ".join(problems)
 
 
 def _song_result(data: dict, total: int) -> dict:
@@ -1305,17 +1436,22 @@ def step_lines(lyrics: str) -> list[tuple[float, int]]:
     repeats ("Lima apel di meja" after "lima apel") or names something else ("dua
     murid" before any counting) is no step."""
     out, previous, run = [], None, -1
-    for t, text in _timed_lines(lyrics):
-        found = _SUNG_NUMBER_RE.search(text or "")
-        if not found:
-            continue
-        word = found.group(1).lower()
-        value = int(word) if word.isdigit() else _NUMBER_VALUES[word]
-        if value == 1 or (previous is not None and value == previous + 1):
-            if value == 1:
-                run += 1
-            out.append((t, max(run, 0)))
-        previous = value
+    timed = [(t, text) for t, text in _timed_lines(lyrics) if text]
+    for i, (t, text) in enumerate(timed):
+        values = [int(w) if w.isdigit() else _NUMBER_VALUES[w.lower()] for w in _SUNG_NUMBER_RE.findall(text)]
+        # "Dua tiga bola" sings two steps in one line: they share the line's time
+        gap = (timed[i + 1][0] - t) if i + 1 < len(timed) else float(COUNT_PACE)
+        steps_here = []
+        for j, value in enumerate(values):
+            if j and value == values[j - 1]:
+                continue  # "Ambil satu, satu apel" sings one step
+            if value == 1 or (previous is not None and value == previous + 1):
+                if value == 1:
+                    run += 1
+                steps_here.append(max(run, 0))
+            previous = value
+        for k, step_run in enumerate(steps_here):
+            out.append((round(t + k * gap / len(steps_here), 3), step_run))
     return out
 
 
