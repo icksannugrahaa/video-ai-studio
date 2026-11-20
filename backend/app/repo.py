@@ -289,8 +289,9 @@ class Repo:
         return [self._job_out(r) for r in rows]
 
     def jobs_ahead(self, job_id: int) -> int:
-        """Queued/running jobs (any user) that will run before ``job_id``."""
-        row = self.db.one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running') AND id < ? "
+        """Queued jobs (any user) waiting before ``job_id``. Running jobs are not
+        counted: jobs run side by side, only video generation takes turns."""
+        row = self.db.one("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued' AND id < ? "
                           "AND kind != 'preview'", (job_id,))
         return int(row["n"]) if row else 0
 
@@ -319,6 +320,12 @@ class Repo:
         fields["updated_at"] = now()
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*fields.values(), job_id))
+
+    def queued_jobs(self, limit: int = 50) -> list[dict]:
+        """Queued main-lane jobs, oldest first."""
+        rows = self.db.all("SELECT * FROM jobs WHERE status = 'queued' AND kind != 'preview' ORDER BY id LIMIT ?",
+                           (limit,))
+        return [self._job_out(r) for r in rows]
 
     def next_queued_job(self, preview: bool = False) -> dict | None:
         """Oldest queued job of one lane: main (everything else) or preview."""

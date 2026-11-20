@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.config import Settings
+from app.gates import COMPOSE_LOCK, VIDEO_WORKERS_KEY, VideoGate
 from app.pipeline import genres, media, planner, presets, rig, subtitles
 from app.pipeline.text import split_sentences
 from app.providers import ProviderClient, ProviderError
@@ -239,6 +240,8 @@ class Engine:
         self.repo = repo
         self.box = box
         self.client_factory = client_factory
+        # every clip of every job goes through here: at most the admin's "max video workers" at once
+        self.video_gate = VideoGate(lambda: self.repo.db.get_setting(VIDEO_WORKERS_KEY, "1"))
 
     # ── plumbing ───────────────────────────────────────────────────────
     def _progress(self, job: dict, progress: float, message: str) -> None:
@@ -607,9 +610,22 @@ class Engine:
         full = planner.prompt_sizes(parts)[0]
         if len(prompt) < full:
             log.info("scene %s prompt trimmed %s -> %s chars (model limit %s)", scene["idx"], full, len(prompt), limit)
+        seconds = self._clip_seconds(project, profile, scene, ws)
+
+        def waiting(busy: int, again: bool) -> None:
+            self._progress(job, self.repo.job(job["id"])["progress"],
+                           f"Scene {scene['idx'] + 1}: menunggu giliran generate video "
+                           f"({busy}/{self.video_gate.capacity()} slot dipakai)…")
+
+        with self.video_gate.slot(on_wait=waiting) as waited:
+            if waited:
+                self._progress(job, self.repo.job(job["id"])["progress"], f"Scene {scene['idx'] + 1}: generate video…")
+            return self._generate_video(job, project, profile, client, preset, prompt, seconds, seed, last)
+
+    def _generate_video(self, job, project, profile, client, preset, prompt, seconds, seed, last):
         return client.generate_video(
             profile["video_model"], prompt,
-            seconds=self._clip_seconds(project, profile, scene, ws),
+            seconds=seconds,
             aspect_ratio=preset["model_aspect"], image_png=seed, last_png=last if seed is not None else None,
             enable_audio=bool(project["options"].get("keep_clip_audio")),
             should_cancel=lambda: self.repo.job_status(job["id"]) == "canceled",
@@ -1144,6 +1160,17 @@ class Engine:
 
     # compose ----------------------------------------------------------
     def _compose(self, job, project, preset, scenes, ws, out_name: str = "final", tmp_dir: str = "tmp") -> dict:
+        """One ffmpeg compose at a time server-wide (phone CPU); jobs wait their turn."""
+        if not COMPOSE_LOCK.acquire(blocking=False):
+            self._progress(job, self.repo.job(job["id"])["progress"], "Menunggu giliran menggabungkan video…")
+            while not COMPOSE_LOCK.acquire(timeout=5):
+                self._progress(job, self.repo.job(job["id"])["progress"], "Menunggu giliran menggabungkan video…")
+        try:
+            return self._compose_locked(job, project, preset, scenes, ws, out_name, tmp_dir)
+        finally:
+            COMPOSE_LOCK.release()
+
+    def _compose_locked(self, job, project, preset, scenes, ws, out_name: str, tmp_dir: str) -> dict:
         opts = project["options"]
         song = self._is_song(project)
         keep_audio = bool(opts.get("keep_clip_audio"))
