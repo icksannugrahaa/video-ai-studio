@@ -7,3 +7,6 @@ data/
 ui/node_modules/
 .DS_Store
 CLAUDE.local.md
+.kiro/hooks/auto-allow-tools.json
+docs/kiroween-devpost-story.md
+docs/kiroween-submission-draft.md
