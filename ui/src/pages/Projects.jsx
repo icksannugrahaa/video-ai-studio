@@ -2,7 +2,7 @@ import React from 'react';
 import { api, fileUrl } from '../api.js';
 import { go } from '../App.jsx';
 import Icon from '../components/Icon.jsx';
-import { Button, Empty, RatioIcon, StatusBadge, fmtDuration, timeAgo, useToast } from '../components/kit.jsx';
+import { Button, Empty, RatioIcon, StatusBadge, fmtDuration, timeAgo, useDialog, useToast } from '../components/kit.jsx';
 import { useT, useI18n } from '../i18n.jsx';
 
 const EXAMPLES = ['projects.ex1', 'projects.ex2', 'projects.ex3', 'projects.ex4'];
@@ -163,6 +163,7 @@ export default function Projects() {
   const t = useT();
   const { lang } = useI18n();
   const toast = useToast();
+  const dialog = useDialog();
   const [projects, setProjects] = React.useState(null);
   const [profiles, setProfiles] = React.useState([]);
   const [presets, setPresets] = React.useState([]);
@@ -184,6 +185,31 @@ export default function Projects() {
     const t = setInterval(() => { if (!document.hidden) loadProjects(); }, 5000);
     return () => clearInterval(t);
   }, [anyActive, loadProjects]);
+
+  // The whole project goes: scenes, clips, backups, song and final video. A running job is stopped first.
+  async function removeProject(e, p) {
+    e.preventDefault();
+    e.stopPropagation();
+    const name = p.title || p.prompt || `#${p.id}`;
+    const ok = await dialog.confirm({
+      title: t('editor.deleteTitle'), danger: true, confirmLabel: t('editor.deleteConfirm'),
+      body: (
+        <>
+          <p style={{ marginTop: 0 }}><b>{name}</b></p>
+          <p>{t('editor.deleteBody')}</p>
+          {p.active_job && <div className="alert warn"><Icon name="alert" /><div>{t('editor.deleteRunning')}</div></div>}
+        </>
+      ),
+    });
+    if (!ok) return;
+    try {
+      await api.del(`/projects/${p.id}`);
+      setProjects((list) => (list || []).filter((x) => x.id !== p.id));
+      toast(t('editor.projectDeleted'), 'ok');
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  }
 
   const presetById = Object.fromEntries(presets.map((p) => [p.id, p]));
   const q = query.trim().toLowerCase();
@@ -238,6 +264,8 @@ export default function Projects() {
       <div className="pgrid">
         {shown.map((p) => (
           <a key={p.id} className="pcard" href={`#/projects/${p.id}`}>
+            <button type="button" className="pcard-delete" title={t('projects.delete')} aria-label={t('projects.delete')}
+              onClick={(e) => removeProject(e, p)}><Icon name="trash" size={14} /></button>
             <Thumb project={p} />
             <div className="pcard-body">
               <div className="pcard-title">{p.title || p.prompt || `Project #${p.id}`}</div>

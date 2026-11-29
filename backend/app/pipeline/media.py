@@ -31,7 +31,7 @@ def ffmpeg_bin() -> str:
 def _run(args: list, cwd: Path | None = None, timeout: int = _TIMEOUT) -> None:
     cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", *map(str, args)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=str(cwd) if cwd else None)
+        proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(cwd) if cwd else None)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0:
@@ -46,7 +46,7 @@ def probe(path: Path) -> dict:
     proc = subprocess.run(
         [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,r_frame_rate,nb_frames,duration",
          "-of", "json", str(path)],
-        capture_output=True, timeout=60,
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
     )
     if proc.returncode != 0:
         raise MediaError(f"ffprobe gagal untuk {Path(path).name}")
@@ -113,12 +113,43 @@ def audible_end(path: Path) -> float:
     silence that must not become a frozen end of the video."""
     length = duration(path)
     proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", str(path), "-af", "silencedetect=n=-40dB:d=0.5",
-                           "-f", "null", "-"], capture_output=True, timeout=_TIMEOUT)
+                           "-f", "null", "-"], capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT)
     starts = re.findall(r"silence_start: ([\d.]+)", proc.stderr.decode("utf-8", "replace"))
     ends = re.findall(r"silence_end: ([\d.]+)", proc.stderr.decode("utf-8", "replace"))
     if starts and (len(ends) < len(starts) or float(ends[-1]) >= length - 0.1):
         return round(float(starts[-1]), 3)
     return round(length, 3)
+
+
+# what ffprobe calls an audio container → the extension the app stores it under
+_AUDIO_FORMATS = {"mp3": ".mp3", "wav": ".wav", "ogg": ".ogg", "flac": ".flac", "aac": ".aac",
+                  "mov,mp4,m4a,3gp,3g2,mj2": ".m4a"}
+MIN_SONG_SECONDS = 3.0
+
+
+def audio_ext(path: Path) -> str:
+    """Extension for a generated song, after checking it really is one: a known
+    audio container with an audio stream and at least a few seconds of sound."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise MediaError("ffprobe tidak ditemukan")
+    proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=format_name,duration:stream=codec_type",
+                           "-of", "json", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    if proc.returncode != 0:
+        raise MediaError("file lagu tidak bisa dibaca")
+    info = json.loads(proc.stdout or b"{}")
+    fmt = (info.get("format") or {}).get("format_name") or ""
+    if fmt not in _AUDIO_FORMATS:
+        raise MediaError(f"format lagu tidak didukung ({fmt or 'tidak dikenal'})")
+    if not any(s.get("codec_type") == "audio" for s in info.get("streams") or []):
+        raise MediaError("file lagu tidak berisi audio")
+    try:
+        seconds = float((info.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        seconds = 0.0
+    if seconds < MIN_SONG_SECONDS:
+        raise MediaError("lagu terlalu pendek atau kosong")
+    return _AUDIO_FORMATS[fmt]
 
 
 def has_audio(path: Path) -> bool:
@@ -141,7 +172,7 @@ def image_size(path: Path) -> tuple[int, int]:
     if not ffprobe:
         raise MediaError("ffprobe tidak ditemukan")
     proc = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
-                           "-of", "json", str(path)], capture_output=True, timeout=60)
+                           "-of", "json", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
     streams = json.loads(proc.stdout or b"{}").get("streams") or [] if proc.returncode == 0 else []
     if not streams or not streams[0].get("width"):
         raise MediaError("ukuran gambar tidak terbaca")
@@ -183,7 +214,7 @@ def _grey_frames(path: Path, first_only: bool = False) -> list[bytes]:
             *(["-frames:v", "1"] if first_only else []),
             "-vf", f"scale={w}:{h},format=gray", "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0:
@@ -233,7 +264,7 @@ def _grey_frame(path: Path, *, last: bool) -> bytes | None:
             "-i", str(path), "-vf", f"scale={w}:{h}:flags=area,format=gray",
             *([] if last else ["-frames:v", "1"]), "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0:
@@ -242,6 +273,26 @@ def _grey_frame(path: Path, *, last: bool) -> bytes | None:
     if len(proc.stdout) < size:
         return None
     return proc.stdout[-size:] if last else proc.stdout[:size]
+
+
+# Measured on 17 real muse clips (project 19 lab, 2026-11-29): framing kept 1.2-29.4, zoomed in 91.8-139.1.
+FRAMING_BREAK = 60.0
+
+
+def framing_drift(path: Path) -> float:
+    """How far a clip's last frame left its first frame's framing: the mean grey
+    difference of the left and right borders (tiny frames), which people rarely
+    cross but any zoom or reframing changes completely."""
+    first, last = _grey_frame(path, last=False), _grey_frame(path, last=True)
+    if not first or not last or len(first) != len(last):
+        return 0.0
+    w, h = _GAP_SIZE
+    band = max(1, w // 8)  # an eighth of the width on each side
+    total = 0.0
+    for cols in (range(0, band), range(w - band, w)):
+        diffs = [abs(first[y * w + x] - last[y * w + x]) for y in range(h) for x in cols]
+        total += sum(diffs) / len(diffs)
+    return total
 
 
 def seam_gap(prev: Path, nxt: Path) -> float:
@@ -294,7 +345,7 @@ def still_tail(path: Path) -> float:
     args = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(path),
             "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0 or rate <= 0:
@@ -315,7 +366,7 @@ def seam_colour_mean(path: Path, *, last: bool = False) -> tuple[float, float, f
     args = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", *(["-sseof", "-0.5"] if last else []), "-i", str(path),
             *([] if last else ["-frames:v", "1"]), "-vf", f"scale={w}:{h},format=rgb24", "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     size = w * h * 3
@@ -426,7 +477,7 @@ def has_filter(name: str) -> bool:
     distro builds on plain Linux servers and in PRoot may be older)."""
     if name not in _FILTER_CACHE:
         try:
-            proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-filters"], capture_output=True, timeout=30)
+            proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-filters"], capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
             names = {line.split()[1] for line in proc.stdout.decode("utf-8", "replace").splitlines()
                      if len(line.split()) >= 3 and not line.startswith(" ---")}
             _FILTER_CACHE[name] = name in names

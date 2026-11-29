@@ -21,6 +21,7 @@ class ProfileBody(BaseModel):
     tts_model: str = Field(default="", max_length=200)
     image_model: str = Field(default="", max_length=200)
     vision_model: str = Field(default="", max_length=200)
+    music_model: str = Field(default="", max_length=200)
     tts_voice: str = Field(default="", max_length=120)
     clip_seconds: int = Field(default=5, ge=2, le=30)
 
@@ -96,7 +97,11 @@ class ModelsProbeBody(BaseModel):
 
 
 # Which model kinds each profile field accepts (router ``kind`` vocabulary).
-FIELD_KINDS = {"chat": ("chat", "vision"), "video": ("video",), "tts": ("tts",), "image": ("image",)}
+FIELD_KINDS = {"chat": ("chat", "vision"), "video": ("video",), "tts": ("tts",), "image": ("image",),
+               "music": ("music",)}
+# A field also lists the models whose ``capabilities`` (router catalog) name it: one model may chat,
+# make video and music at once.
+FIELD_CAPABILITY = {"video": "video", "music": "music", "image": "image"}
 # Speech models that only work over realtime/WebSocket sessions or translate speech.
 _NON_HTTP_TTS = ("realtime", "livetranslate", "-s2s", "omni")
 
@@ -110,7 +115,8 @@ def _models_payload(client) -> dict:
     for model in models:
         grouped.setdefault(model["kind"], []).append(model["id"])
     by_field = {
-        field: sorted({m["id"] for m in models if m["kind"] in kinds
+        field: sorted({m["id"] for m in models
+                       if (m["kind"] in kinds or FIELD_CAPABILITY.get(field) in m.get("capabilities", ()))
                        and not (field == "tts" and any(x in m["id"].lower() for x in _NON_HTTP_TTS))},
                       key=str.lower)
         for field, kinds in FIELD_KINDS.items()

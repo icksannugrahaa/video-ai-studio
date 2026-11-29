@@ -579,3 +579,25 @@ video { width: 100%; background: #000; border-radius: 10px; }
   .scene-thumb { width: 48px; height: 32px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* rebuild guide: what happens now, what to do next, how far it is */
+.rebuild-guide { border: 1px solid var(--accent-line); background: var(--accent-soft); }
+.rebuild-guide h3 { font-size: 15px; margin: 0; display: flex; align-items: center; gap: 8px; }
+.rebuild-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.rebuild-steps li { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; }
+.rebuild-steps li .num { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 600; border: 1px solid var(--line); color: var(--muted); }
+.rebuild-steps li.done .num { background: var(--ok); border-color: transparent; color: var(--on-accent); }
+.rebuild-steps li.current .num { border-color: var(--accent); color: var(--accent); }
+.rebuild-steps li.failed .num { border-color: var(--bad); color: var(--bad); }
+.rebuild-steps li.todo strong, .rebuild-steps li.done strong { color: var(--muted); font-weight: 500; }
+.rebuild-steps li > div { flex: 1; min-width: 0; }
+
+/* delete button on a project card: shows on hover (always on touch screens) */
+.pcard { position: relative; }
+.pcard-delete { position: absolute; top: 8px; right: 8px; z-index: 2; width: 30px; height: 30px; border-radius: 8px;
+  display: grid; place-items: center; border: 1px solid var(--line-2); background: var(--surface); color: var(--muted);
+  cursor: pointer; opacity: 0; transition: opacity .15s, color .15s, border-color .15s; }
+.pcard:hover .pcard-delete, .pcard:focus-within .pcard-delete { opacity: 1; }
+.pcard-delete:hover { color: var(--bad); border-color: var(--bad); }
+@media (hover: none) { .pcard-delete { opacity: 1; } }

@@ -5,7 +5,6 @@ import { Button, CopyButton, Dropzone, fmtClock } from '../kit.jsx';
 import { totalSeconds } from './shared.js';
 import { useT } from '../../i18n.jsx';
 
-const GEMINI_URL = 'https://gemini.google.com/app';
 const MODES = [
   ['none', 'x', 'music.modeNone', 'music.modeNoneDesc'],
   ['external', 'music', 'music.modeExternal', 'music.modeExternalDesc'],
@@ -25,7 +24,13 @@ function Choice({ active, icon, title, desc, disabled, onClick }) {
   );
 }
 
-export default function MusicPanel({ project, busy, clipsReady, run, setOption, toast, onPlan }) {
+// The song job of this project: the running one, else the latest (to show why it failed).
+function musicJob(project, activeJob) {
+  if (activeJob) return activeJob.kind === 'music' ? activeJob : null;
+  return project.jobs.find((j) => j.kind === 'music') || null;
+}
+
+export default function MusicPanel({ project, busy, activeJob, clipsReady, run, setOption, toast, onPlan, onCancelJob }) {
   const t = useT();
   const o = project.options;
   const id = project.id;
@@ -41,6 +46,14 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
   const songFirst = song && !project.scenes.length; // the scenes will follow this song
   const total = songFirst ? project.target_seconds : Math.round(totalSeconds(project.scenes));
   const allClips = project.scenes.length > 0 && clipsReady === project.scenes.length;
+  const auto = o.music_mode === 'generate';
+  const manual = o.music_mode === 'external' || auto; // the auto mode keeps the manual upload as a fallback
+  const job = musicJob(project, activeJob);
+  const making = job && ['queued', 'running'].includes(job.status);
+  async function makeSong() {
+    const result = await run(() => api.post(`/projects/${id}/music-generate`));
+    if (result) toast(t('music.autoStarted', { model: project.music_model }), 'ok');
+  }
   const save = (options, msg = t('music.savedDefault')) => run(() => api.patch(`/projects/${id}`, { options }), msg);
 
   async function generate(path, msg) {
@@ -52,7 +65,9 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
   async function upload(file) {
     if (file.size > 30 * 1024 * 1024) { toast(t('music.fileTooLarge'), 'bad'); return; }
     setUploading(true);
-    await run(() => api.upload(`/projects/${id}/music`, file), t('music.uploaded', { name: file.name }));
+    // after a rebuild with new lyrics, the upload of the new song also builds the storyboard
+    const result = await run(() => api.upload(`/projects/${id}/music`, file));
+    if (result) toast(t(result.plan_started ? 'music.uploadedPlanning' : 'music.uploaded', { name: file.name }), 'ok');
     setUploading(false);
   }
 
@@ -68,8 +83,10 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
         <div className="opt-label">{t('music.modeLabel')}</div>
         <div className="choices">
           {MODES.map(([value, icon, title, desc]) => (
-            <Choice key={value} active={o.music_mode === value} icon={icon} title={t(title)} desc={t(desc)}
-              disabled={value === 'generate'} onClick={() => save({ music_mode: value })} />
+            <Choice key={value} active={o.music_mode === value} icon={icon} title={t(title)}
+              desc={value === 'generate' && !project.music_model ? t('music.modeGenerateNoModel') : t(desc)}
+              disabled={value === 'generate' && !project.music_model && o.music_mode !== 'generate'}
+              onClick={() => save({ music_mode: value })} />
           ))}
         </div>
       </div>
@@ -86,7 +103,7 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
         </div>
       )}
 
-      {o.music_mode === 'external' && (
+      {manual && (
         <div className="steps">
           {song && (
             <div className="s"><div>
@@ -112,7 +129,7 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
           )}
 
           <div className="s"><div>
-            <h3>{song ? t('music.copyPromptSong') : t('music.copyPromptMusic')}</h3>
+            <h3>{auto ? t('music.autoPromptTitle') : song ? t('music.copyPromptSong') : t('music.copyPromptMusic')}</h3>
             <p className="muted small" style={{ margin: 0 }}>
               {t('music.copyPromptHint1')}<b>{fmtClock(total)}</b>{songFirst ? t('music.copyPromptHint2First') : t('music.copyPromptHint2')}
             </p>
@@ -120,8 +137,7 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
               placeholder={songFirst ? t('music.promptPlaceholderFirst') : project.scenes.length ? t('music.promptPlaceholderReady') : t('music.promptPlaceholderEmpty')}
               onChange={(e) => setPrompt(e.target.value)} />
             <div className="row">
-              <CopyButton text={prompt} label={t('music.copyPrompt')} className="primary" />
-              <a className="btn" href={GEMINI_URL} target="_blank" rel="noreferrer"><Icon name="external" /> {t('music.openGemini')}</a>
+              {!auto && <CopyButton text={prompt} label={t('music.copyPrompt')} className="primary" />}
               {prompt !== (o.music_prompt || '') && <Button icon="check" onClick={() => save({ music_prompt: prompt }, t('music.promptSaved'))}>{t('action.save')}</Button>}
             </div>
             {!song && (
@@ -136,8 +152,41 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
             )}
           </div></div>
 
+          {auto && (
+            <div className="s"><div>
+              <h3>{t('music.autoTitle')}</h3>
+              <p className="muted small" style={{ margin: 0 }}>
+                {t(song ? 'music.autoHintSong' : 'music.autoHintMusic', { model: project.music_model || '—' })}
+              </p>
+              {making ? (
+                <>
+                  <div className="progress striped" style={{ margin: '4px 0' }}>
+                    <div style={{ width: `${Math.max(3, (job.progress || 0) * 100)}%` }} />
+                  </div>
+                  <div className="row between faint small">
+                    <span>{job.message || t('music.autoWaiting')} · {Math.round((job.progress || 0) * 100)}%</span>
+                    {activeJob && <Button className="sm ghost" icon="x" onClick={onCancelJob}>{t('music.autoStopWaiting')}</Button>}
+                  </div>
+                  <p className="faint small" style={{ margin: 0 }}>{t('music.autoCancelNote')}</p>
+                </>
+              ) : (
+                <>
+                  {job && job.status === 'failed' && (
+                    <div className="alert bad"><Icon name="alert" /><div>{t('music.autoFailed', { msg: job.message })}</div></div>
+                  )}
+                  <div className="row">
+                    <Button className="primary" icon="sparkles" disabled={busy || !project.music_model} onClick={makeSong}>
+                      {o.music_file ? t('music.autoAgain') : t('music.autoGo')}
+                    </Button>
+                    {song && songFirst && <span className="faint small">{t('music.autoPlansNext')}</span>}
+                  </div>
+                </>
+              )}
+            </div></div>
+          )}
+
           <div className="s"><div>
-            <h3>{t('music.uploadTitle')}</h3>
+            <h3>{auto ? t('music.uploadFallbackTitle') : t('music.uploadTitle')}</h3>
             {o.music_file ? (
               <div className="audio-file">
                 <Icon name="music" />
@@ -154,7 +203,7 @@ export default function MusicPanel({ project, busy, clipsReady, run, setOption, 
             </Dropzone>
           </div></div>
 
-          {songFirst && o.music_file && (
+          {songFirst && o.music_file && !making && (
             <div className="s"><div>
               <h3>{t('music.planFromSongTitle')}</h3>
               <p className="muted small" style={{ margin: 0 }}>{t('music.planFromSongHint')}</p>

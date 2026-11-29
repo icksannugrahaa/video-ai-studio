@@ -108,12 +108,14 @@ def _overlaps(a: Box, b: Box) -> bool:
 
 
 def build(after_png: bytes, before_png: bytes | None, boxes: list[Box], container: Box | None, *,
-          total: int, surface: Box | None = None) -> Rig:
+          total: int, surface: Box | None = None, toward: int | None = None) -> Rig:
     """A rig from a frame with ``len(boxes)`` counted objects in a row, able to draw
     the row up to ``total``. ``before_png`` (the same shot's first frame) finds the
     newest object and its outline; the new spots stay off ``container`` (where the
-    objects come from) and on ``surface`` (the table). Raises :class:`RigError` when
-    the boxes do not look like one row or the free space cannot hold the rest."""
+    objects come from) and on ``surface`` (the table). ``toward`` (-1 left, 1 right)
+    is the side the shot says the row grows on, which wins over the guess from the
+    frames. Raises :class:`RigError` when the boxes do not look like one row or the
+    free space cannot hold the rest."""
     after = _open(after_png)
     before = _open(before_png) if before_png else None
     if before is not None and before.size != after.size:
@@ -143,7 +145,10 @@ def build(after_png: bytes, before_png: bytes | None, boxes: list[Box], containe
     else:  # the whole row is new: it grows toward where the objects come from, else right
         centre = (boxes[0][0] + boxes[-1][2]) / 2
         step_dir = -1 if container and (container[0] + container[2]) / 2 < centre else 1
-    if len(placed) > 1:
+    if toward in (-1, 1) and toward != step_dir:
+        step_dir = toward  # the end of the row on that side is where the next one goes
+        newest = 0 if step_dir < 0 else len(boxes) - 1
+    elif len(placed) > 1:
         newest = max(placed) if step_dir > 0 else min(placed)
     edge = boxes[newest]
     if len(boxes) > 1:

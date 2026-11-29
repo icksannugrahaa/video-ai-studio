@@ -7,6 +7,7 @@ from app.db import Database, dumps, loads, now
 from app.security import hash_password, hash_token, new_api_token
 
 PROFILE_FIELDS = ("name", "base_url", "chat_model", "video_model", "tts_model", "image_model", "vision_model",
+                  "music_model",
                   "tts_voice", "clip_seconds")
 PROJECT_FIELDS = ("title", "prompt", "preset", "target_seconds", "language", "profile_id")
 DEFAULT_OPTIONS = {
@@ -15,7 +16,7 @@ DEFAULT_OPTIONS = {
     "keep_clip_audio": False,    # model-generated clip audio under the narration
     "music_volume": 0.25,
     "voice": "",                 # overrides the profile voice when set
-    "music_mode": "external",    # none | external (made outside, uploaded) | generate (provider, later)
+    "music_mode": "external",    # none | external (made outside, uploaded) | generate (router music model)
     "music_prompt": "",          # brief for an AI music generator (written by the planner)
     "music_file": "",
     "music_style": "instrumental",  # instrumental (backsound under narration) | song (lyrics replace narration)
@@ -100,10 +101,11 @@ class Repo:
     def create_profile(self, user_id: int, data: dict, api_key_enc: str) -> int:
         return self.db.execute(
             "INSERT INTO profiles(user_id, name, base_url, api_key_enc, chat_model, video_model, tts_model, "
-            "image_model, vision_model, tts_voice, clip_seconds, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "image_model, vision_model, music_model, tts_voice, clip_seconds, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, data["name"], data["base_url"], api_key_enc, data.get("chat_model", ""),
              data.get("video_model", ""), data.get("tts_model", ""), data.get("image_model", ""),
-             data.get("vision_model", ""),
+             data.get("vision_model", ""), data.get("music_model", ""),
              data.get("tts_voice", ""), int(data.get("clip_seconds") or 5), now()),
         )
 
@@ -163,6 +165,14 @@ class Repo:
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(f"UPDATE projects SET {sets} WHERE id = ? AND user_id = ?",
                         (*fields.values(), project_id, user_id))
+
+    def cancel_project_jobs(self, project_id: int) -> int:
+        """Stop every queued or running job of a project (preview lane included)."""
+        return self.db.execute("UPDATE jobs SET status = 'canceled', message = 'Project dihapus' "
+                               "WHERE project_id = ? AND status IN ('queued','running')", (project_id,))
+
+    def project_exists(self, project_id: int) -> bool:
+        return self.db.one("SELECT 1 AS x FROM projects WHERE id = ?", (project_id,)) is not None
 
     def delete_project(self, user_id: int, project_id: int) -> bool:
         return self.db.execute("DELETE FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)) > 0

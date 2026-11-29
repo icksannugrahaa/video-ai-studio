@@ -126,9 +126,14 @@ and usually show an open waving hand. Keep counted objects few (at most 5), larg
 the video model can render them; never rely on on-screen numbers or text. At most one intro scene and one
 closing/recap scene; every other scene delivers a beat."""
 
+# Seen live (project 19, 2026-11-27): "hands in laps" with no seat made the video model invent seats or
+# sit a child on the basket stool; a row starting at the far end of a long table from the basket made the
+# teacher stretch or slide along it; a child next to the basket stool stood in front of the basket.
 _OBJECTS = """  Counted objects: START says "exactly three large red apples in a row on the table"; ACTION brings
   exactly one more from a named place and says the others do not move; END says "exactly four ...". The count in END must
-  equal the count in START plus what ACTION adds. {counting} Each object is set down gently and stays perfectly still
+  equal the count in START plus what ACTION adds. All counted objects are identical: the same size, shape and ONE
+  named colour, written word for word the same in every shot (e.g. "large bright-red balls"); never multicoloured,
+  mixed colours, or "bright" without a colour. {counting} Each object is set down gently and stays perfectly still
   where it is put: never rolled, bounced, tossed, juggled or made to jump (round objects such as balls roll and
   multiply on screen); prefer objects that cannot roll (apples, blocks, stars) unless the user names the object, and
   then say it "rests still". The hands then leave the objects alone until END
@@ -147,13 +152,23 @@ _OBJECTS = """  Counted objects: START says "exactly three large red apples in a
   that amount. ACTION says the hand takes each object from it ("takes one
   apple from the basket, places it ...") so nothing appears from nowhere, always naming the object, and END is the pose
   ACTION finishes in, the same pose in every shot of the sequence (e.g. hands lowered). ACTION names each object's spot
-  from the object before it ("directly to the right of the third apple"), never "the next empty spot". The first shot of
-  a sequence gives every person's place on screen and nobody sits or stands between the camera and the objects (e.g. one
-  child at each end of the table, turned three-quarters toward the camera). The first shot of a counting sequence leaves visible empty space, in the
-  frame and on the surface, for the final count (e.g. a long table with the row starting at its far left end, "the
-  tabletop is bare"), and ACTION names the free spot for each new object, each one a hand's width from the one before. Describe that space only as bare surface: never name
-  the objects that will fill it or their final count ("room for five apples"), because the video model draws every
-  object a shot names, right away."""
+  from the object before it ("directly to the left of the third apple"), never "the next empty spot". The first shot of
+  a sequence gives every person's place and pose on screen, and nobody stands between the camera and the objects or
+  the container. Everyone stands unless the location names a seat for them: never "hands in laps", "sitting" or "sit
+  up" without a named chair or bench; a standing child rests both hands on the table edge. The one who places stands
+  behind the surface right next to the container, within one arm's reach of it, and the row starts on the surface
+  directly in front of that person and grows AWAY from the container, so every take-and-place is one short reach
+  without a step, e.g. the basket on a low stool touching the right end of the table, the teacher standing behind
+  the table's right half next to it, the first apple directly in front of her and each next one directly to the LEFT
+  of the one before. Nobody stands at the container's end of the surface: the others stand at the other end or
+  behind the far part of the row, turned three-quarters toward the camera, so the container is never hidden. When
+  the idea asks the others to count along, they show it only by singing each number with the song, nodding and
+  looking at the newest object as it lands, never by pointing, touching the objects or raising fingers. The first
+  shot of a counting sequence leaves visible empty space, in the frame and on the surface, for the final count ("the
+  tabletop is bare"), and ACTION names the free spot for each new object, each one a finger's width from the one
+  before so the whole row stays within reach. Describe that space only as bare surface: never name the objects that
+  will fill it or their final count ("room for five apples"), because the video model draws every object a shot
+  names, right away."""
 
 _EDIT = """You edit an existing video storyboard. Apply the user's instruction and return the COMPLETE
 updated storyboard in the same JSON format, including "concept" and "bible". Keep the concept's promise unless
@@ -294,8 +309,16 @@ SONG_REACH = ("Each placing the action names is timed to land ON its sung number
 SONG_PLACING = ("Each object is set down as the number it brings the count to is sung, one object per sung number, and "
                 "none at any other time. After the last placing the hands stay off the objects and the characters keep "
                 "singing and bobbing to the beat until the last frame, never freezing.")
+# Seen live (muse, 20k-char prompt read to the end): the name of the place came out as a poster
+# with "Kelas Cerah" on it, so the clip never gets the name and every kind of lettering is ruled out.
+NO_TEXT = ("No on-screen text, captions or watermarks, and no readable letters, words or numbers anywhere in the "
+           "scene: no signs, posters, labels or name boards with writing; the room has no name written on it.")
+# Seen live (muse, 2026-11-27): the framing still jumped in the first second and drifted while the hand
+# reached, so the first frame's framing is named as the one to keep.
 CAMERA_LOCK = ("The camera is fixed on a tripod: no pan, tilt, zoom, push-in, pull-back or drift; the walls, windows and "
-               "table edges keep the same position in the frame from the first to the last frame.")
+               "table edges keep the same position in the frame from the first to the last frame. The framing of the "
+               "first frame is the framing of the whole clip: no reframing in the first second, and the camera does "
+               "not follow a hand, an object or a person.")
 _STILL_CAMERA_RE = re.compile(r"\b(locked[- ]off|camera (?:stays )?still|fixed (?:camera|[\w-]* ?shot)|static camera)\b", re.I)
 ENDING_SHOT = ("The last frame is supplied as well: the action ends exactly on it, with every object where it "
                "shows it; move naturally from the first image to the last one, and keep everyone moving at natural speed "
@@ -320,6 +343,15 @@ _FUTURE_ROOM_RE = re.compile(
     r"\b(?:room|space)\s+for\s+(?:(?:the|all|up to|exactly)\s+)?(?:\d+|" + "|".join(
         "one two three four five six seven eight nine ten eleven twelve more new remaining future later other "
         "additional extra".split()) + r")\b(?:\s+[a-z-]+){0,2}?\s+[a-z-]+s\b", re.I)
+
+
+def drop_place_names(options: dict, shot: str) -> str:
+    """The shot without the names of the bible's locations. Seen live (muse,
+    2026-11-27): a place name in the prompt came out as a sign on the wall; the
+    planner also opens shots with it ("Ruang Kelas Ceria, counting table; ...")."""
+    for _, (name, _look) in parse_locations(options.get("bible_locations") or "").items():
+        shot = re.sub(rf"\b{re.escape(name)}\b\s*[,:;]?\s*", "", shot)
+    return shot.strip()
 
 
 def drop_future_objects(shot: str) -> str:
@@ -368,7 +400,8 @@ _COUNT_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r") (?:(?!" + _
 _KEPT_RE = re.compile(r"\bThe ([a-z][a-z -]*?)(?: (?:at|on|in|beside|near|by|under|behind) [^;.]*?)? stays in clear view", re.I)
 _LEFT_IN_RE = re.compile(r"\bexactly \w+(?: more)? in (?:(?:a|an|the) )?(?:[a-z-]+ )*?([a-z]+)\b"
                          r"(?=\s+(?:at|on|in|beside|near|by|under|behind|front|rear|back|left|right)\b|[,;.]|$)"
-                         r"|\b(?!(?:is|are|now|stays|remains|left|sits|lies|stands|be|hands?|arms?|palms?|mouths?|completely|"
+                         r"|\b(?!(?:the|a|an|its|their|his|her|is|are|now|stays|remains|left|sits|lies|stands|be|hands?|"
+                         r"arms?|palms?|mouths?|completely|"
                          r"totally|fully|entirely|almost|still|already|nearly|quite)\b)([a-z]+) empty\b", re.I)
 
 
@@ -389,7 +422,10 @@ _HELD_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r")(?: more)? in
                       r"(?=\s+(?:at|on|in|beside|near|by|under|behind|front|rear|back|left|right)\b|\s*[,;.]|\s*$)", re.I)
 
 
-_NOW_EMPTY_RE = re.compile(r"\b(?:the|a|an) ([a-z]+)\b(?: (?:on|at|in|by|near|beside)\b[^.;]*?)?,?\s+(?:is|stays|remains|now|left) empty\b", re.I)
+# the head noun may carry adjectives: "the low open woven basket on a stool touching the
+# right end of the table is empty" empties the basket, never the table
+_NOW_EMPTY_RE = re.compile(r"\b(?:the|a|an) (?:[a-z-]+ ){0,5}?([a-z]+)\b(?: (?:on|at|in|by|near|beside|touching)\b[^.;]*?)?"
+                           r",?\s+(?:is|stays|remains|now|left) empty\b", re.I)
 
 
 def _number(word: str) -> int | None:
@@ -407,13 +443,22 @@ _CLAUSE_HEAD_RE = re.compile(r"^\s*(?:and\s+)?(?:(?:a|an|the)\s+)?(?:[a-z\u2019'
 _CLAUSE_EMPTY_RE = re.compile(r"\b(?:is|stays|remains|now|left|lies|sits|stands)\s+empty\b|\bholding\s+(?:zero|no)\b",
                               re.I)
 _EXACT_RE = re.compile(r"\bexactly (\d+|" + "|".join(_NUMBERS) + r")\b", re.I)
+# Where one count's words end: a new clause, a new count, or an "and" that starts a
+# new object ("and a basket"); "red, yellow and blue" stays a colour list, so the
+# "in a basket" after it still belongs to the count.
+_COUNT_END_RE = re.compile(r"[;.]|\bexactly\b|\band\b(?=\s+(?:the|a|an|its|their|his|her|\d+|"
+                           + "|".join(_NUMBERS) + r")\b)", re.I)
 
 
 def _container_of(text: str) -> str | None:
     """The container a clause puts its objects in ("... in one layer inside a low
-    open woven basket on a stool" → basket); rows and layers are no containers."""
-    found = [m.group(1).lower() for m in _INSIDE_RE.finditer(text)]
-    found = [w for w in found if w not in _NOT_CONTAINERS]
+    open woven basket on a stool" → basket); rows and layers are no containers, nor
+    is what follows one ("in a row starting at the far left" → none, not "starting")."""
+    found = []
+    for m in _INSIDE_RE.finditer(text):
+        tail = re.split(r"\b(?:in|inside|within)\b", m.group(0), flags=re.I)[-1]
+        if not any(w in _NOT_CONTAINERS for w in tail.lower().split()):
+            found.append(m.group(1).lower())
     return found[-1] if found else None
 
 
@@ -439,9 +484,11 @@ def _state_checks(state: str, action: str = "") -> dict | None:
     # "exactly five apples in a basket" counts what a container holds, not what lies in view
     count, held, inside, held_noun = None, [], {}, ""
     for m in _COUNT_RE.finditer(state):
-        rest = re.split(r"[;.]|\bexactly\b|\band\b", state[m.end():], maxsplit=1)[0]  # this count's own words
+        rest = _COUNT_END_RE.split(state[m.end():], maxsplit=1)[0]  # this count's own words
         name = _CONTAINER_NAME_RE.match(state[m.end():]) if _IN_CONTAINER_RE.match(state[m.end():]) else None
-        place = name.group(1).lower() if name else _container_of(rest)
+        # "balls in one layer in a low open woven basket": the layer is how they lie, the basket holds them
+        place = (name.group(1).lower() if name and name.group(1).lower() not in _NOT_CONTAINERS
+                 else _container_of(rest))
         if not place:
             count = count or m
             continue
@@ -506,21 +553,21 @@ def _bible_lines(options: dict) -> str:
 
 def start_frame_prompt(options: dict, visual_prompt: str, location: str = "") -> str:
     """Text-to-image prompt for the first frame of a shot that has no frame to start from."""
-    shot = drop_future_objects((visual_prompt or "").strip())
+    shot = drop_place_names(options, drop_future_objects((visual_prompt or "").strip()))
     place = location_look(options, location)
-    if place:
-        shot = f"{place[0]}: {place[1].rstrip('.')}. {shot}"
+    if place:  # its look only: a name in the prompt gets drawn as a sign on the wall
+        shot = f"{place[1].rstrip('.')}. {shot}"
     start = _SHOT_RE.search(shot)
     head = shot.split("START:")[0].strip()
     state = start.group(0).replace("START:", "", 1).strip() if start else shot
     return (f"{_bible_lines(options)} One still frame from the video, before anything moves. Camera and place: {head} "
             f"The frame shows exactly: {state} Every counted object is clearly visible and separated, nothing in front "
-            "of it. No text, captions or watermarks.").strip()
+            f"of it. {NO_TEXT}").strip()
 
 
 def end_frame_prompt(options: dict, visual_prompt: str) -> str:
     """Image-edit instruction turning a shot's first frame into its last one."""
-    shot = drop_future_objects((visual_prompt or "").strip())
+    shot = drop_place_names(options, drop_future_objects((visual_prompt or "").strip()))
     action, end = _ACTION_RE.search(shot), _END_RE.search(shot)
     style = (options.get("bible_style") or "").strip().rstrip(".")
     return ("Edit this still frame from an animated video into the moment right after this action: "
@@ -533,6 +580,7 @@ def end_frame_prompt(options: dict, visual_prompt: str) -> str:
 
 _FINDING_COUNT_RE = re.compile(r"([a-z-]+(?: in [a-z-]+)?) (\d+), seharusnya (\d+)")
 _FINDING_MISSING_RE = re.compile(r"([a-z-]+) tidak terlihat")
+ZOOM_FINDING = "kamera zoom"  # the clip left the first frame's wide framing (media.framing_drift)
 _FINDING_STEP_RE = re.compile(r"detik (\d+(?:\.\d+)?): ([a-z-]+) (\d+), seharusnya (\d+)")
 END_NOTE = "Frame terakhir"
 STEP_NOTE = "Tengah clip"  # a frame between two placings of a multi-step shot
@@ -557,20 +605,156 @@ def _note_sections(clip_error: str | None) -> dict[str, str]:
     return sections
 
 
-def correction_note(clip_error: str | None) -> str | None:
-    """The last take's findings ("apples 4, seharusnya 5") as an order for the
-    next take; ``None`` when the clip had no such finding."""
+def findings_of(clip_error: str | None) -> list[str]:
+    """The findings a scene note lists, back as the checks wrote them."""
     sections = _note_sections(clip_error)
     body = sections.get(END_NOTE, "")
-    said = [f"{seen} {noun} instead of {want}" for noun, seen, want in _FINDING_COUNT_RE.findall(body)]
-    said += [f"no {noun} in view" for noun in _FINDING_MISSING_RE.findall(body)]
-    said += [f"{seen} {noun} instead of {want} at second {float(t):.0f}"
-             for t, noun, seen, want in _FINDING_STEP_RE.findall(sections.get(STEP_NOTE, ""))]
+    found = [f"{noun} {seen}, seharusnya {want}" for noun, seen, want in _FINDING_COUNT_RE.findall(body)]
+    found += [f"{word} tidak terlihat" for word in _FINDING_MISSING_RE.findall(body)]
+    found += [ZOOM_FINDING] if ZOOM_FINDING in body else []
+    found += [f"detik {t}: {noun} {seen}, seharusnya {want}"
+              for t, noun, seen, want in _FINDING_STEP_RE.findall(sections.get(STEP_NOTE, ""))]
+    return found
+
+
+def correction_note(clip_error: str | None, visual_prompt: str = "", placings=()) -> str | None:
+    """The last take's findings ("apples 4, seharusnya 5") as an order for the
+    next take; ``None`` when the clip had no such finding."""
+    return retake_note(findings_of(clip_error), visual_prompt, placings=placings)
+
+
+_ROW_RE = re.compile(r"^([a-z-]+) (\d+), seharusnya (\d+)$")
+_HELD_RE_F = re.compile(r"^([a-z-]+) in ([a-z-]+) (\d+), seharusnya (\d+)$")
+_MISSING_RE_F = re.compile(r"^([a-z-]+) tidak terlihat$")
+_STEP_RE_F = re.compile(r"^detik (\d+(?:\.\d+)?): ([a-z-]+) (\d+), seharusnya (\d+)$")
+
+
+def _said(found: list[str]) -> list[str]:
+    out = []
+    for f in found:
+        if m := _STEP_RE_F.match(f):
+            out.append(f"{m.group(3)} {m.group(2)} instead of {m.group(4)} at second {float(m.group(1)):.0f}")
+        elif m := _HELD_RE_F.match(f):
+            out.append(f"{m.group(3)} {m.group(1)} in {m.group(2)} instead of {m.group(4)}")
+        elif m := _ROW_RE.match(f):
+            out.append(f"{m.group(2)} {m.group(1)} instead of {m.group(3)}")
+        elif m := _MISSING_RE_F.match(f):
+            out.append(f"no {m.group(1)} in view")
+        elif f == ZOOM_FINDING:
+            out.append("the camera zoomed in")
+    return out
+
+
+def frame_fix_note(found: list[str]) -> str | None:
+    """What a redrawn keyframe must show, from what was wrong in the last drawing.
+    Seen live (project 19): a first frame redrawn with the same prompt came back
+    with 9, then 8 balls in the basket where 10 belonged."""
+    said = _said(found)
     if not said:
         return None
-    return (f"A previous take of this shot went wrong ({'; '.join(said)}). In this take every object is placed one at "
-            "a time, exactly when its number is due, and it must end exactly as END says: no object disappears, none "
-            "is added, and every place that holds objects stays in view.")
+    wants = []
+    for f in found:
+        if m := _HELD_RE_F.match(f):
+            wants.append(f"exactly {_count_word(int(m.group(4)))} {m.group(1)} inside the {m.group(2)} "
+                         f"(the last drawing had {m.group(3)})")
+        elif m := _ROW_RE.match(f):
+            wants.append(f"exactly {_count_word(int(m.group(3)))} {m.group(1)} lying in the row "
+                         f"(the last drawing had {m.group(2)})")
+        elif m := _MISSING_RE_F.match(f):
+            wants.append(f"the {m.group(1)} fully in view")
+    return (f"A previous drawing of this frame was wrong ({'; '.join(said)}). Draw it again with "
+            + "; ".join(wants) + ". Count every object one by one before finishing: each one fully visible and "
+            "separated, none hidden, cut off or stacked, and every container in view.")
+
+
+def retake_note(found: list[str], visual_prompt: str = "", *, placings=(), seam: bool = False,
+                earlier: list[list[str]] = ()) -> str | None:
+    """What the next take must do differently, from what the checks saw in the last
+    one: it spells out where the take went wrong and what that spot must show, and
+    never rewrites the shot (people, places, camera and song stay as written).
+    ``placings``: seconds from the clip's start at which each placing is due;
+    ``seam``: the take did not start from its supplied first frame; ``earlier``:
+    findings of the takes before the last one. ``None`` when there is nothing to fix."""
+    said = _said(found)
+    if not said and not seam:
+        return None
+    counts = row_counts(visual_prompt) if visual_prompt else None
+    end = end_checks(visual_prompt) if visual_prompt else None
+    noun = (counts[2] if counts else (end or {}).get("noun")) or "objects"
+    one = _singular(noun)
+    steps = (counts[1] - counts[0]) if counts else 0
+    box = next(iter((end or {}).get("held") or {}), None)
+    where = ""
+    if box:
+        stays = _stays_put(visual_prompt, box)
+        if stays.startswith(f"The {box} stands "):
+            where = " " + stays[len(f"The {box} stands "):].split(" for the whole clip")[0]
+    fixes = []
+    for f in found:
+        if m := _STEP_RE_F.match(f):
+            at, seen, want = float(m.group(1)), int(m.group(3)), int(m.group(4))
+            if seen > want:
+                fixes.append(f"At second {at:.1f} there were {seen} {noun} instead of {want}: a {one} was set down "
+                             f"too early or two at once. Each {one} lands on its own sung number, never ahead of it, "
+                             f"and the hands hold one {one} at a time.")
+            else:
+                fixes.append(f"At second {at:.1f} there were only {seen} {noun} instead of {want}: the placings ran "
+                             f"late. By second {at:.1f} exactly {_count_word(want)} "
+                             + (f"{one} is" if want == 1 else f"{noun} are") + " already down.")
+        elif m := _HELD_RE_F.match(f):
+            place, seen, want = m.group(2), int(m.group(3)), int(m.group(4))
+            why = (f"it was refilled or {noun} came from somewhere else: every {one} placed comes out of the {place}, "
+                   f"so it holds one {one} fewer after each placing" if seen > want else
+                   f"{noun} vanished from it or more were taken than placed: exactly one {one} leaves the {place} "
+                   f"per placing")
+            fixes.append(f"The {place} ended with {seen} {noun} instead of {want}; {why}. Its {noun} lie side by side "
+                         f"in one layer, each one fully visible, so the {place} visibly holds exactly "
+                         f"{_count_word(want)} at the last frame.")
+        elif m := _ROW_RE.match(f):
+            seen, want = int(m.group(2)), int(m.group(3))
+            if seen > want:
+                fixes.append(f"It ended with {seen} {noun} in the row instead of {want}: {seen - want} too many. A "
+                             f"{one} was doubled, appeared without being carried in, or was placed after the last "
+                             "placing. "
+                             + (f"In this take exactly {_count_word(steps)} placing{'s' if steps != 1 else ''} "
+                                f"happen{'' if steps != 1 else 's'}, one {one} each; " if steps else "")
+                             + f"after the last one the hands do not go back"
+                             + (f" to the {box}" if box else "") + ", and no other " + one + " enters the frame.")
+            else:
+                fixes.append(f"It ended with only {seen} {noun} in the row instead of {want}: {want - seen} missing. A "
+                             f"{one} vanished, was hidden or a placing was skipped. "
+                             + (f"In this take each of the {_count_word(steps)} placings visibly sets down its own "
+                                f"{one} and lets go; " if steps > 1 else "")
+                             + f"every {one} in the row stays in view, no hand, arm or body covers it, and none "
+                             "rolls away.")
+            fixes.append(f"At the last frame exactly {_count_word(want)} {noun if want != 1 else one} lie in the row, "
+                         "counted one by one, as END says.")
+        elif m := _MISSING_RE_F.match(f):
+            word = m.group(1)
+            fixes.append(f"The {word} was out of view. It stays fully in the frame for the whole clip"
+                         + (where if word == box else "") + "; nobody stands, leans or reaches in front of it, and "
+                         "the camera does not move.")
+    if ZOOM_FINDING in found:
+        fixes.append("The camera zoomed in or reframed toward the people. This take keeps the wide framing of the "
+                     "first frame to the last frame: the whole table, every object and the container stay in view, "
+                     "and the people stay the size they are in the first frame.")
+    if seam:
+        fixes.append("The take did not start from the supplied image (the framing, the people or the objects "
+                     "jumped). This take starts exactly on that image and keeps its framing, people and objects from "
+                     "the first frame.")
+    if placings and any(_ROW_RE.match(f) or _STEP_RE_F.match(f) for f in found):
+        due = "; ".join(f"the {_ORDINALS[i] if i < len(_ORDINALS) else str(i + 1) + 'th'} {one} lands at second "
+                        f"{_seconds_text(t)}" for i, t in enumerate(placings))
+        fixes.append(f"Timing of the placings: {due}.")
+    head = (f"A previous take of this shot went wrong ({'; '.join(said)})." if said else
+            "A previous take of this shot went wrong.")
+    history = [s for s in (_said(f) for f in earlier) if s]
+    if history:
+        head += " Earlier takes: " + " | ".join("; ".join(s) for s in history) + "."
+    return (f"{head} Fix only this, and keep everything else (people, places, camera, objects and song) exactly as "
+            "the shot describes: " + " ".join(fixes) + " In this take every object is placed one at a time, exactly "
+            "when its number is due, and it must end exactly as END says: no object disappears, none is added, and "
+            "every place that holds objects stays in view.")
 
 
 _HELD_FINDING_RE = re.compile(r"^[a-z-]+ in [a-z-]+ \d+, seharusnya \d+$")
@@ -670,6 +854,17 @@ def boxes_question(noun: str, container: str | None = None) -> str:
             "Reply with JSON only: {" + ",".join(keys) + "}")
 
 
+_ROW_SIDE_RE = re.compile(r"\b(?:to the |directly |just |immediately )(left|right) of\b", re.I)
+
+
+def row_side(visual_prompt: str) -> int | None:
+    """The side the shot's ACTION grows its row on: -1 left, 1 right, ``None``
+    when it does not say or says both."""
+    action = _ACTION_RE.search(visual_prompt or "")
+    sides = {m.group(1).lower() for m in _ROW_SIDE_RE.finditer(action.group(1) if action else "")}
+    return (-1 if sides == {"left"} else 1) if len(sides) == 1 else None
+
+
 def row_counts(visual_prompt: str) -> tuple[int, int, str] | None:
     """(count at START, count at END, noun) of a shot whose row of counted objects
     grows by at most :data:`MAX_COUNT_STEPS`; ``None`` for any other shot."""
@@ -683,6 +878,118 @@ def row_counts(visual_prompt: str) -> tuple[int, int, str] | None:
         action = _ACTION_RE.search(visual_prompt or "")
         first = end["count"] - (len(_SOURCE_RE.findall(action.group(1))) if action else 0)
     return (first, end["count"], end["noun"]) if 0 <= end["count"] - first <= MAX_COUNT_STEPS else None
+
+
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+             "eleventh", "twelfth")
+
+
+def _count_word(n: int) -> str:
+    return "none" if n == 0 else next((w for w, v in _NUMBERS.items() if v == n), str(n))
+
+
+def _singular(noun: str) -> str:
+    if re.search(r"(?:ch|sh|x|s|z)es$", noun):
+        return noun[:-2]
+    return noun[:-1] if noun.endswith("s") else noun
+
+
+_COLOURS = ("red", "orange", "yellow", "green", "blue", "purple", "violet", "pink", "white", "black", "brown",
+            "grey", "gray", "teal", "turquoise", "gold", "silver")
+
+
+def _look_of(visual_prompt: str, noun: str) -> str:
+    """The words a shot gives its counted objects ("large bright-red play" balls)."""
+    for m in _COUNT_RE.finditer(visual_prompt or ""):
+        if m.group(2).lower() == noun:
+            words = visual_prompt[m.start(1) + len(m.group(1)):m.start(2)].split()
+            return " ".join(words)
+    return ""
+
+
+def colour_rule(visual_prompt: str, noun: str) -> str:
+    """Every counted object keeps one colour. Seen live (muse, 2026-11-27): balls
+    planned as "large bright play balls" came out in every colour, and a red one
+    turned purple a second after it was set down."""
+    one = _singular(noun)
+    look = _look_of(visual_prompt, noun)
+    if look and any(re.search(rf"\b{c}\b", look, re.I) for c in _COLOURS):
+        return (f"Every {one} is the same {look} {one}: identical size, shape and colour, and none of them ever "
+                f"takes another colour.")
+    return (f"Each {one} keeps exactly its own colour from the first to the last frame; no {one} changes colour, "
+            f"and no two {noun} swap places.")
+
+
+def count_rule(visual_prompt: str) -> str:
+    """The exact tally of a counting shot after every placing, row and container
+    both. Seen live (muse, 2026-11-27): with only START and END given, the basket
+    still held all its balls at the end and the second ball appeared on the table
+    without being taken from it. ``""`` when the shot counts nothing."""
+    start, end = start_checks(visual_prompt) or {}, end_checks(visual_prompt) or {}
+    held0, held1 = start.get("held") or {}, end.get("held") or {}
+    box = next((k for k in held1 if k in held0), None)
+    counts = row_counts(visual_prompt)
+    if not counts:
+        if not box or held0[box] != held1[box] or not held1[box] or moves_objects(visual_prompt):
+            return ""
+        noun = end.get("held_noun") or "objects"
+        return (f"Exact count for the whole clip: exactly {_count_word(held1[box])} {noun} in the {box}, side by "
+                f"side in one single layer, none on top of another, each one fully visible; nothing is taken out of "
+                f"the {box} or added to it, and no {_singular(noun)} lies anywhere else in view. "
+                + _stays_put(visual_prompt, box) + " " + colour_rule(visual_prompt, noun))
+    first, final, noun = counts
+    if final == first:
+        return ""
+    one = _singular(noun)
+    colour = colour_rule(visual_prompt, noun)
+    if box and held0[box] - held1[box] != final - first:
+        box = None  # the shot's own numbers do not add up: say nothing about the container
+    def state(row: int) -> str:
+        if box:
+            rest = held0[box] - (row - first)
+            left = f" and exactly {_count_word(rest)} in the {box}" if rest else f" and the {box} empty"
+        else:
+            left = ""
+        here = f"exactly {_count_word(row)} {noun if row != 1 else one} in the row" if row else f"no {noun} in the row"
+        return here + left
+    steps = [f"after the {_ORDINALS[i] if i < len(_ORDINALS) else str(i + 1) + 'th'} placing {state(first + i + 1)}"
+             for i in range(final - first)]
+    rule = (f"Exact counts, step by step: at the first frame {state(first)}; " + "; ".join(steps)
+            + f"; from then until the last frame {state(final)}. ")
+    if box:
+        rule += (f"Each {one} that joins the row is one the hand visibly lifts out of the {box}, so the {box} holds "
+                 f"one {one} fewer after every placing; no {one} is ever added to the {box}, appears on its own or "
+                 f"is duplicated. The {box} holds its {noun} side by side in one single layer, none on top of "
+                 f"another, each one fully visible, so its count can be seen at every moment. ")
+        rule += _stays_put(visual_prompt, box)
+    else:
+        rule += f"No {one} appears on its own or is duplicated."
+    return f"{rule.strip()} {colour}"
+
+
+_SUPPORT_RE = re.compile(r"\b(?:on|atop|upon)\s+(?:(?:a|an|the)\s+)?((?:[a-z-]+\s+){0,3}?(?:stool|chair|shelf|stand|"
+                         r"bench|box|crate|floor|mat|rug|cart|trolley))\b", re.I)
+
+
+def _stays_put(visual_prompt: str, box: str) -> str:
+    """Where the container stands for the whole clip, from the shot's START. Seen
+    live (muse, 2026-11-27): the basket written "on a low stool touching the right
+    end of the table" sat on the tabletop instead, and the stool stood empty."""
+    start = _SHOT_RE.search(visual_prompt or "")
+    text = start.group(0) if start else ""
+    where, support = "", None
+    for at in re.finditer(rf"\b{re.escape(box)}\b([^;.]*)", text, re.I):  # "the basket stool" names no place
+        phrase = " ".join(at.group(1).split(",")[0].split()).strip(" ,")
+        found = _SUPPORT_RE.match(phrase)
+        if found:
+            where, support = phrase, found
+            break
+    if not support:
+        return (f"The {box} stays exactly where it is at the first frame for the whole clip: it is never lifted, "
+                f"moved or pushed.")
+    seat = support.group(1).lower().split()[-1]
+    return (f"The {box} stands {where} for the whole clip, never on the table: it is never lifted, moved or pushed, "
+            f"and the {seat} is never empty or left without the {box}.")
 
 
 def end_problems(checks: dict, reply: dict) -> list[str]:
@@ -714,7 +1021,9 @@ def link_shots(scenes: list[dict]) -> None:
 # Longest prompt each video model accepts (Dreamina ``max_prompt_length``, checked
 # 2026-11-11). Past it Dreamina keeps Generate disabled and the clip never starts,
 # so the optional guidance of a long prompt is dropped first. Unknown models: no cap.
-PROMPT_LIMITS = (("seedance-2.5", 15000), ("seedance-2.0", 4000))
+# Longest prompt each video model reads in full; muse-web-video: checked 2026-11-27 with marker
+# prompts up to 20,000 chars (the object named last still showed up).
+PROMPT_LIMITS = (("seedance-2.5", 15000), ("seedance-2.0", 4000), ("muse-web-video", 20000))
 
 # Drop order when a prompt is over the cap: the highest rank goes first. What the
 # seed image already shows goes before the general craft rules; rank 0 always stays.
@@ -727,12 +1036,208 @@ def prompt_limit(video_model: str) -> int | None:
     return next((limit for key, limit in PROMPT_LIMITS if key in name), None)
 
 
+_PLACER_RE = re.compile(r"\b([A-Z][\w'\u2019-]+(?: [A-Z][\w'\u2019-]+)?) (?:takes|lifts|picks|grabs|brings|draws|pulls)\b")
+_PRONOUNS = {"she", "he", "they", "it"}
+
+
+def _placer(visual_prompt: str) -> str:
+    action = _ACTION_RE.search(visual_prompt or "")
+    names = [m.group(1) for m in _PLACER_RE.finditer(action.group(1))] if action else []
+    return next((n for n in names if n.split()[-1].lower() not in _PRONOUNS), "the one who places them")
+
+
+_SPOT_RE = re.compile(r"\b(?:places?|puts?|sets?) (?:it|the \w+|one)\s+([^,.;]+)", re.I)
+REACH_SECONDS = 1.0  # a take-and-place: the hand leaves the object's place about a second before it lands
+def placing_timeline(visual_prompt: str, placings=(), seconds: float | None = None) -> str:
+    """The whole clip second by second for a counting shot timed to a song: each
+    placing, the pause between two placings, the rest after the last one, and how
+    many times the hand goes into the container. Seen live (muse, project 19): with
+    a number sung every 4 s, ten takes in a row set the balls down every 2 s and
+    still placed one more on the last sung number, ending one ball over."""
+    counts = row_counts(visual_prompt)
+    if not counts or counts[1] == counts[0] or not placings or not seconds:
+        return ""
+    first, final, noun = counts
+    steps = final - first
+    if len(placings) != steps:
+        return ""
+    one = _singular(noun)
+    who = _placer(visual_prompt)
+    end = end_checks(visual_prompt) or {}
+    held = end.get("held") or {}
+    box = next(iter(held), None)
+    start_box = ((start_checks(visual_prompt) or {}).get("held") or {}).get(box) if box else None
+    action = _ACTION_RE.search(visual_prompt or "")
+    spots = [m.group(1).strip() for m in _SPOT_RE.finditer(action.group(1))] if action else []
+    source = f"the {box}" if box else f"where the {noun} come from"
+    beats, clock = [], 0.0
+    for i, land in enumerate(float(t) for t in placings):
+        take = max(clock, land - REACH_SECONDS)
+        if take - clock >= 0.5:
+            idle = ("stands with both hands lowered and sways to the beat" if i == 0 else
+                    f"straightens up with both hands up at chest height, sings and sways; the hands stay away "
+                    f"from {source}")
+            beats.append(f"{_seconds_text(clock)}–{_seconds_text(take)} s: {who} {idle}")
+        row = first + i + 1
+        left = f", {_count_word(start_box - i - 1) if start_box - i - 1 else 'none'} in the {box}" \
+            if box and start_box is not None else ""
+        spot = f" {spots[i]}" if i < len(spots) else ""
+        ordinal = _ORDINALS[row - 1] if row <= len(_ORDINALS) else f"{row}th"
+        beats.append(f"{_seconds_text(take)} s: {who} takes ONE {one} from {source}; {_seconds_text(land)} s: sets it "
+                     f"down{spot} (the {ordinal} {one}: now {_count_word(row)} {noun if row != 1 else one} in the "
+                     f"row{left}) and lets go")
+        clock = land
+    if float(seconds) - clock >= 0.5:
+        beats.append(f"{_seconds_text(clock)}–{_seconds_text(float(seconds))} s: {who} steps half a step back and "
+                     f"claps or sways to the beat, both hands up at chest height; no {one} is taken")
+    times = "once" if steps == 1 else "twice" if steps == 2 else f"exactly {_count_word(steps)} times"
+    return (f"Timeline of this clip, second by second: " + "; ".join(beats) + ". In the whole clip the hand goes "
+            f"into {source} {times} and never more: a pause between two placings is a pause, never filled with "
+            f"another {one}.")
+
+
+_WENT_WRONG_RE = re.compile(r"went wrong \(([^)]*)\)")
+COUNT_WORDS_CAP = {i: w.upper() for w, i in _NUMBERS.items()}
+
+
+def _others(options: dict, visual_prompt: str, who: str) -> list[str]:
+    """The named people of the shot besides the one who places."""
+    names = [name for name, _ in cast_entries(options.get("bible_character") or "") if name != who]
+    named = [n for n in names if re.search(rf"\b{re.escape(n.split()[0])}\b", visual_prompt or "")]
+    return named or names[:2]  # a shot that names nobody else still has the cast of the bible in the room
+
+
+def counting_clip_prompt(options: dict, visual_prompt: str, *, placings, sung_numbers, from_hug: bool = False,
+                         correction: str = "", seconds: float = 10) -> str | None:
+    """A short prompt for a song-timed counting shot that starts on the previous
+    clip's last frame: what the first frame shows, each placing on its sung
+    number, then an ending that keeps the placer's hands busy far from the table.
+    Seen live (muse, project 19, 2026-11-29): the stacked rule prompt (8.5k chars)
+    ended one ball over in 14 of 14 takes; this form ended right in 5 of 6, the
+    hug being what stopped the extra placing. ``None`` when the shot is no such step."""
+    counts = row_counts(visual_prompt)
+    if not counts or counts[1] == counts[0]:
+        return None
+    first, final, noun = counts
+    steps = final - first
+    if len(placings) != steps or len(sung_numbers) != steps:
+        return None
+    one = _singular(noun)
+    who = _placer(visual_prompt)
+    if who == "the one who places them":
+        return None
+    others = _others(options, visual_prompt, who)
+    box = next(iter((end_checks(visual_prompt) or {}).get("held") or {}), None)
+    source = f"the {box}" if box else "its place"
+    action = _ACTION_RE.search(visual_prompt or "")
+    spots = [m.group(1).strip() for m in _SPOT_RE.finditer(action.group(1))] if action else []
+    style = (options.get("bible_style") or "").strip().rstrip(".")
+    lines = [f"{style}. " if style else ""]
+    lines[0] += (f"One continuous {_seconds_text(float(seconds))}-second shot, camera fixed on a tripod, framing "
+                 "exactly as in the supplied image, which is the first frame. The people, their clothes, the room and "
+                 "every object look exactly as in that image.")
+    where = f"; the {box} holds the other {noun}" if box else ""
+    if from_hug and others:
+        pose = (f"{who} kneels behind the table between {' and '.join(others)}, one arm around each"
+                if len(others) > 1 else f"{who} kneels behind the table beside {others[0]}, an arm around "
+                f"{others[0]}'s shoulders")
+        look = _look_of(visual_prompt, noun)
+        lines.append(f"The first frame shows exactly {COUNT_WORDS_CAP.get(first, first)} {(look + ' ') if look else ''}"
+                     f"{noun} in a row on the table{where}. {pose}.")
+    else:
+        start = _SHOT_RE.search(visual_prompt or "")
+        state = start.group(0).replace("START:", "", 1).strip() if start else ""
+        lines.append(f"The first frame shows: {state}")
+    timing = " and ".join(f'"{w}" at second {_seconds_text(t)}' for w, t in zip(sung_numbers, placings))
+    act = [f"The song sings {timing}."]
+    if from_hug and others:
+        act.append(f"In the first second {who} lets go, stands up and steps back to the place next to {source}.")
+    for i, (word, spot) in enumerate(zip(sung_numbers, spots + [""] * steps)):
+        row = first + i + 1
+        lead = f"{who} takes ONE {one}" if i == 0 else f"then takes ONE more {one}"
+        if i:
+            act.append(f"{who} smiles at the children, hands lowered,")
+        act.append(f"{lead} from {source} and sets it on the table {spot or 'next to the others'} as \"{word}\" is "
+                   f"sung ({_count_word(row)} on the table).")
+    last = _ORDINALS[final - 1] if 0 < final <= len(_ORDINALS) else f"{final}th"
+    if len(others) >= 2:
+        act.append(f"Right after the {last} {one} is set down, {who} walks around the end of the table to the "
+                   f"children, kneels between {' and '.join(others)} and puts one arm around each child; the three "
+                   f"of them sway and smile together until the last frame. {who}'s hands stay on the children, away "
+                   f"from the table and {source}.")
+    elif others:
+        act.append(f"Right after the {last} {one} is set down, {who} walks around the end of the table to "
+                   f"{others[0]}, kneels beside {others[0]} and puts an arm around {others[0]}'s shoulders; the two of "
+                   f"them sway and smile together until the last frame. {who}'s hands stay on {others[0]}, away from "
+                   f"the table and {source}.")
+    else:
+        act.append(f"Right after the {last} {one} is set down, {who} steps away from the table, folds both arms and "
+                   f"sways to the beat until the last frame, hands away from the table and {source}.")
+    look = _look_of(visual_prompt, noun)
+    act.append(f"The clip ends with exactly {COUNT_WORDS_CAP.get(final, final)} {(look + ' ') if look else ''}{noun} "
+               "on the table.")
+    lines.append(" ".join(act))
+    wrong = _WENT_WRONG_RE.search(correction or "")
+    if wrong:
+        lines.append(f"A previous take went wrong ({wrong.group(1)}). This take places exactly {_count_word(steps)} "
+                     f"{noun if steps != 1 else one}, one at a time, and no more.")
+    lines.append(f"No {one} rolls, appears or disappears. Real-time speed. No text or captions. Wide shot from the "
+                 "first to the last frame: the camera never moves, zooms or cuts closer, also during the hug, and the "
+                 "whole table stays in the frame.")
+    if ZOOM_FINDING in (correction or "") or "the camera zoomed in" in (correction or ""):
+        lines.append("The previous take zoomed in during the ending: this take stays in the wide shot of the first "
+                     "frame until the last frame, the people as small as they are in the first frame.")
+    return "\n\n".join(lines)
+
+
+def sung_numbers(lyrics: str, start: float, end: float) -> list[str]:
+    """The number word sung at each counting step inside ``start``-``end``."""
+    out = []
+    for t, _ in step_lines(lyrics):
+        if start - 0.25 <= t < end - 0.25:
+            text = next((x for s, x in _timed_lines(lyrics) if abs(s - t) < 0.01 and x), "")
+            words = _SUNG_NUMBER_RE.findall(text)
+            out.append(words[0].capitalize() if words else text)
+    return out
+
+
+def rest_rule(visual_prompt: str, placings=(), seconds: float | None = None) -> str:
+    """What the hands do after the last placing of a counting shot, with the
+    seconds it lasts. Seen live (muse, project 19): a 10 s clip with two placings
+    done by second 5 kept taking balls from the basket until it had placed four:
+    "the hands never go back" left the hands with nothing else to do."""
+    counts = row_counts(visual_prompt)
+    if not counts or counts[1] == counts[0]:
+        return ""
+    final, noun = counts[1], counts[2]
+    who = _placer(visual_prompt)
+    box = next(iter((end_checks(visual_prompt) or {}).get("held") or {}), None)
+    away = f", away from the {box}" if box else ""
+    steps = counts[1] - counts[0]
+    rest = (f"{who} steps half a step back from the table{away}, keeps both hands up at chest height and claps "
+            f"softly or sways to the beat; nobody reaches toward the {box or 'place the ' + noun + ' come from'} or "
+            f"the {noun} again, and exactly {_count_word(final)} {noun} stay in the row.")
+    one = _singular(noun)
+    last = _ORDINALS[final - 1] if 0 < final <= len(_ORDINALS) else f"{final}th"
+    # seen live (muse, project 19): told to rest "from second 6.5", the teacher set the fourth ball down by
+    # second 3.5, filled the gap with a fifth and only then rested; the rest starts at the last placing itself
+    now = (f"There {'is' if steps == 1 else 'are'} exactly {_count_word(steps)} placing{'s' if steps != 1 else ''} "
+           f"in this clip. The moment the {last} {one} is set down")
+    if placings and seconds:
+        done = round(min(float(seconds), float(placings[-1]) + 1.0), 1)
+        if float(seconds) - done < 1.0:
+            return ""
+        now += f" (due by second {_seconds_text(done)}, or earlier if the placings run early)"
+    return (f"{now}, the placing is over: from that moment to the last frame {rest} No further {one} is taken, "
+            f"however much of the clip is left.")
+
+
 def clip_prompt_parts(options: dict, visual_prompt: str, sung: str = "", seeded: bool = False,
                       previous: str = "", correction: str = "", ends_on_image: bool = False,
-                      location: str = "") -> list[tuple[str, int]]:
+                      location: str = "", placings=(), seconds: float | None = None) -> list[tuple[str, int]]:
     """The pieces of :func:`clip_prompt` with their drop rank (0 = always kept)."""
     style = (options.get("bible_style") or "").strip().rstrip(".")
-    shot = drop_future_objects((visual_prompt or "").strip())
+    shot = drop_place_names(options, drop_future_objects((visual_prompt or "").strip()))
     cast = cast_entries(options.get("bible_character") or "")
     character = cast_for_shot(options.get("bible_character") or "", shot).strip().rstrip(".")
     world = (options.get("bible_world") or "").strip().rstrip(".")
@@ -752,8 +1257,17 @@ def clip_prompt_parts(options: dict, visual_prompt: str, sung: str = "", seeded:
     if world:
         parts.append((f"Setting: {world}.", 0))
     if place:
-        parts.append((f"Place, the same every time it appears — {place[0]}: {place[1].rstrip('.')}.", 0))
+        parts.append((f"Place, the same every time it appears: {place[1].rstrip('.')}.", 0))
     parts.append((f"Shot: {shot}", 0))
+    tally = count_rule(shot)
+    if tally:
+        parts.append((tally, _DROP_SONG_PLACING))
+    timeline = placing_timeline(shot, placings, seconds)
+    if timeline:  # dropped last, and only for a short prompt limit (seedance 2.0: 4000)
+        parts.append((timeline, _DROP_SONG_PLACING))
+    after = rest_rule(shot, placings, seconds)
+    if after:
+        parts.append((after, _DROP_SONG_PLACING))
     if correction:
         parts.append((correction, 0))
     if seeded:
@@ -778,7 +1292,7 @@ def clip_prompt_parts(options: dict, visual_prompt: str, sung: str = "", seeded:
     parts.append((SHOT_STABLE, 0))
     parts.append((REAL_TIME, 0))
     parts.append((SHOT_CRAFT if counts_objects(options.get("genre")) else SHOT_CRAFT_STORY, _DROP_CRAFT))
-    parts.append(("No on-screen text, captions or watermarks.", 0))
+    parts.append((NO_TEXT, 0))
     return parts
 
 
@@ -818,6 +1332,10 @@ def clip_prompt(options: dict, visual_prompt: str, sung: str = "", seeded: bool 
 _BPM_RE = re.compile(r"(\d{2,3})\s*BPM", re.I)
 
 
+def _seconds_text(t: float) -> str:
+    return f"{max(t, 0.0):.1f}".rstrip("0").rstrip(".")
+
+
 def sung_direction(options: dict, start: float, end: float) -> str:
     """Song mode: lyric lines heard between ``start`` and ``end`` (timeline
     seconds), timed from the clip's own start, plus the tempo — the video model
@@ -830,7 +1348,8 @@ def sung_direction(options: dict, start: float, end: float) -> str:
     tempo = f" at {bpm.group(1)} BPM" if bpm else ""
     if not lines:
         return f"Music plays (instrumental); the character moves on the beat{tempo}." if tempo else ""
-    timed = "; ".join(f'{t:.0f}s "{text}"' for t, text in lines)
+    # one decimal: "4s" for a number sung at 4.5 s put the placing half a second early
+    timed = "; ".join(f'{_seconds_text(t)}s "{text}"' for t, text in lines)
     return (f"A song is sung during this shot ({timed}): the character sings along with simple, happy body movement "
             f"on the beat{tempo}, without hand signs, finger counting or waving.")
 
@@ -872,12 +1391,20 @@ def min_clip_seconds(clip_seconds: int) -> int:
 # Clip lengths each video model accepts, (min, max) seconds: Dreamina's duration
 # picker (``get_common_config``, checked 2026-11-12: Seedance 2.0 / Fast / Mini
 # 4-15 s, Seedance 2.5 4-30 s). Unknown models: the profile's number as is.
-CLIP_RANGES = (("seedance-2.5", (4, 30)), ("seedance-2.0", (4, 15)))
+# muse-web-video: every clip came back 10.0 s whatever duration was asked (project 19, 2026-11-27:
+# 9, 6, 6, 9 and 10 s asked), so it is planned and requested as a fixed 10 s.
+CLIP_RANGES = (("seedance-2.5", (4, 30)), ("seedance-2.0", (4, 15)), ("muse-web-video", (10, 10)))
 
 
 def clip_range(video_model: str) -> tuple[int, int] | None:
     name = (video_model or "").lower()
     return next((span for key, span in CLIP_RANGES if key in name), None)
+
+
+def fixed_clip(video_model: str) -> bool:
+    """Whether the video model makes clips of one length only."""
+    span = clip_range(video_model)
+    return bool(span and span[0] == span[1])
 
 
 def clip_limit(video_model: str, clip_seconds) -> int:
@@ -947,9 +1474,9 @@ def counts_objects(genre_id: str | None) -> bool:
     return picked is None or picked.teaching
 
 
-def normalize(data: dict, *, clip_seconds: int, limit_seconds: int, genre: str = "") -> dict:
+def normalize(data: dict, *, clip_seconds: int, limit_seconds: int, genre: str = "", fixed: bool = False) -> dict:
     """Clamp durations, drop empty scenes, and stop before the preset limit."""
-    min_s = min_clip_seconds(clip_seconds)
+    min_s = clip_seconds if fixed else min_clip_seconds(clip_seconds)
     scenes, total = [], 0.0
     for raw in data.get("scenes") or []:
         if not isinstance(raw, dict):
@@ -1003,7 +1530,7 @@ _MANY_STEPS = ("At most {steps} counting steps per shot, done one after another:
                "next one starts, never two at once, so counting from 0 to 5 takes two shots (e.g. 0 to 2, then 2 to 5) "
                "plus an opening and a closing shot when the idea needs them. Every placing is a separate sentence of "
                "ACTION saying the hand takes one object from the place and naming its spot (\"takes one apple from the "
-               "basket, places it directly to the right of the first\"). Without a song spread the placings evenly, about one every three seconds, the "
+               "basket, places it directly to the left of the first\"), the row growing away from the basket. Without a song spread the placings evenly, about one every three seconds, the "
                "first by the second second; in a song each placing falls on the lyric line of the number it brings the "
                "count to.")
 
@@ -1058,7 +1585,7 @@ def _series_block(genre_id: str, episode: dict | None) -> tuple[str, str]:
 
 
 def _rules(language: str, clip_seconds: int, target: int, limit: int, aspect: str, song: bool = False,
-           genre: str = genres.DEFAULT, episode: dict | None = None) -> dict:
+           genre: str = genres.DEFAULT, episode: dict | None = None, fixed: bool = False) -> dict:
     picked = genres.get(genre)
     teaching = picked is None or picked.teaching
     series, series_json = _series_block(genre, episode)
@@ -1069,7 +1596,7 @@ def _rules(language: str, clip_seconds: int, target: int, limit: int, aspect: st
         "series": series, "series_json": series_json,
         "teaching": _TEACHING if teaching else "",
         "objects": _OBJECTS.format(counting=_counting_rule(clip_seconds)) if teaching else "",
-        "language": language, "min_s": min_clip_seconds(clip_seconds), "max_s": clip_seconds,
+        "language": language, "min_s": clip_seconds if fixed else min_clip_seconds(clip_seconds), "max_s": clip_seconds,
         "words": int(clip_seconds * WORDS_PER_SECOND), "wps": WORDS_PER_SECOND,
         "target": target, "limit": limit, "aspect": aspect,
     }
@@ -1113,13 +1640,13 @@ objects exact; a part with no words shows a matching instrumental moment. Copy e
 def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seconds: int, target_seconds: int,
                     limit_seconds: int, aspect: str, song: bool = False, lyrics: str = "",
                     song_seconds: float | None = None, genre: str = genres.DEFAULT,
-                    episode: dict | None = None, bible: dict | None = None) -> dict:
+                    episode: dict | None = None, bible: dict | None = None, fixed_clip: bool = False) -> dict:
     """Scenes for an idea. With timed lyrics they follow the song: its lines decide
     how many scenes there are, what each says and how long it lasts. ``genre``
     picks the story structure and direction; ``episode`` plans one episode of a
     series (see :func:`_series_block`), with the series' fixed ``bible``."""
     total = song_seconds or target_seconds
-    parts = lyric_parts(lyrics, total, clip_seconds) if lyrics else []
+    parts = lyric_parts(lyrics, total, clip_seconds, fixed=fixed_clip) if lyrics else []
     request = "Video idea: " + prompt
     if bible and any(bible.values()):
         request += "\n\nFixed bible:\n" + json.dumps(bible, ensure_ascii=False)
@@ -1127,9 +1654,10 @@ def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seco
         listed = "\n".join(f"{i + 1}. {_clock(start)}-{_clock(end)}: {words or '(instrumental)'}"
                            for i, (start, end, words) in enumerate(parts))
         request += _FROM_SONG.format(count=len(parts), parts=listed)
-    rules = _rules(language, clip_seconds, min(total, limit_seconds), limit_seconds, aspect, song, genre, episode)
+    rules = _rules(language, clip_seconds, min(total, limit_seconds), limit_seconds, aspect, song, genre, episode,
+                   fixed=fixed_clip)
     data = _ask_json(client, model, _SYSTEM.format(**rules), request, temperature=0.7)
-    board = normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
+    board = normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre, fixed=fixed_clip)
     crowded = overfull_scenes(board["scenes"], clip_seconds) if not parts and counts_objects(board["genre"] or genre) else []
     if crowded:
         # seen locally: five placings in one 9 s clip came out with balls doubled and lost
@@ -1141,7 +1669,7 @@ def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seco
             fixed = normalize(_ask_json(client, model, _SYSTEM.format(**rules),
                                         request + "\n\nYour storyboard:\n" + json.dumps(data, ensure_ascii=False)
                                         + "\n\n" + fix, temperature=0.4),
-                              clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
+                              clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre, fixed=fixed_clip)
             if len(overfull_scenes(fixed["scenes"], clip_seconds)) < len(crowded):
                 board = {**fixed, "series": fixed["series"] or board["series"]}
         except PlanError:
@@ -1154,16 +1682,16 @@ def plan_storyboard(client, model: str, *, prompt: str, language: str, clip_seco
 
 def edit_storyboard(client, model: str, *, storyboard: dict, instruction: str, language: str,
                     clip_seconds: int, limit_seconds: int, aspect: str, song: bool = False,
-                    genre: str = genres.DEFAULT) -> dict:
-    rules = _rules(language, clip_seconds, limit_seconds, limit_seconds, aspect, song, genre)
+                    genre: str = genres.DEFAULT, fixed_clip: bool = False) -> dict:
+    rules = _rules(language, clip_seconds, limit_seconds, limit_seconds, aspect, song, genre, fixed=fixed_clip)
     instructions = _SYSTEM.format(**rules) + "\n\n" + _EDIT.format(**rules)
     request = ("Current storyboard:\n" + json.dumps(storyboard, ensure_ascii=False)
                + "\n\nInstruction: " + instruction)
     data = _ask_json(client, model, instructions, request, temperature=0.4)
-    return normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre)
+    return normalize(data, clip_seconds=clip_seconds, limit_seconds=limit_seconds, genre=genre, fixed=fixed_clip)
 
 
-_MUSIC = """You write prompts for AI music generators (Gemini / Lyria, Suno, Udio).
+_MUSIC = """You write prompts for AI music generators.
 Write ONE English prompt for the instrumental background music of the video below: genre, mood, tempo in BPM,
 main instruments, "instrumental, no vocals", the exact full length {length} ({total} seconds), and a short
 structure with timestamps that follows the story beats, ending with a soft fade-out (no abrupt ending).
@@ -1371,7 +1899,7 @@ def _song_result(data: dict, total: int) -> dict:
 
 
 def song_prompt(*, style: str, vocal: str, lyrics: str, total: int) -> str:
-    """Prompt for Gemini/Suno: style + vocal + exact length + timestamped lyrics."""
+    """Prompt for any AI music generator: style + vocal + exact length + timestamped lyrics."""
     head = ", ".join(p for p in (style, vocal) if p)
     return (f"{head}. Full song, exact total length {_clock(total)} ({total} seconds), sing each lyric line at "
             f"its timestamp, instrumental intro/outro where marked, gentle fade-out ending.\n\nLyrics:\n{lyrics}")[:6000]
@@ -1391,6 +1919,32 @@ def _timed_lines(lyrics: str) -> list[tuple[float, str]]:
 SONG_FADE_SECONDS = 2.0  # music left to fade out after the last sung word
 
 
+PLACING_LEAD = 1.5  # seconds a placing scene starts before its first sung number
+LEAD_KEEP = 1.0  # seconds the scene before keeps after its own last sung number
+
+
+def _lead_placings(edges: list[float], ordered: list[dict], lyrics: str) -> None:
+    """Move each cut into a scene that opens on a sung counting step
+    ``PLACING_LEAD`` seconds earlier (in place). Seen live (muse, 2026-11-27): a
+    clip starting on its sung "satu" set the ball down 2-3 s late, since the hand
+    has to reach the basket first. The scene before gives the time up, never more
+    than leaves it ``LEAD_KEEP`` after its own last step and 1 s in all."""
+    steps = [t for t, _ in step_lines(lyrics)]
+    for i in range(1, len(edges)):
+        scene = ordered[i] if i < len(ordered) else None
+        edge = edges[i]
+        if not scene or not moves_objects(scene.get("visual_prompt") or ""):
+            continue
+        if not any(edge - 0.25 <= t < edge + PLACING_LEAD for t in steps):
+            continue
+        earliest = edges[i - 1] + 1.0
+        own = [t for t in steps if edges[i - 1] - 0.25 <= t < edge - 0.25]
+        if own:
+            earliest = max(earliest, own[-1] + LEAD_KEEP)
+        first = min(t for t in steps if t >= edge - 0.25)
+        edges[i] = round(max(earliest, min(edge, first - PLACING_LEAD)), 3)
+
+
 def song_lengths(scenes: list[dict], lyrics: str, music_seconds: float | None = None) -> list[float] | None:
     """Scene lengths that put each cut on the sung line nearest its planned start,
     the same timestamps the subtitles use. A scene with no line near it keeps its
@@ -1408,6 +1962,7 @@ def song_lengths(scenes: list[dict], lyrics: str, music_seconds: float | None = 
         at += before
         near = [t for t in lines if abs(t - at) <= min(before, length) / 2 and t > edges[-1]]
         edges.append(min(near, key=lambda t: abs(t - at)) if near else at)
+    _lead_placings(edges, ordered, lyrics)
     if not timed[-1][1]:
         end = timed[-1][0] + SONG_FADE_SECONDS
         end = min(end, music_seconds) if music_seconds else end
@@ -1460,7 +2015,7 @@ def placing_times(lyrics: str, start: float, end: float) -> list[float]:
     return [round(t - start, 3) for t, _ in step_lines(lyrics) if start - 0.25 <= t < end - 0.25]
 
 
-def lyric_parts(lyrics: str, total: float, clip_seconds: int) -> list[tuple[float, float, str]]:
+def lyric_parts(lyrics: str, total: float, clip_seconds: int, fixed: bool = False) -> list[tuple[float, float, str]]:
     """The song cut into clip-sized parts ``(start, end, words)``. Cuts fall on
     the start of a sung line when one fits; a long instrumental stretch is split
     evenly by clip length. A tail too short to film joins the part before it.
@@ -1469,7 +2024,9 @@ def lyric_parts(lyrics: str, total: float, clip_seconds: int) -> list[tuple[floa
     at most :func:`count_steps` of them, spread evenly with the smaller share first
     (0-5 in clips of 8+ s: 0-2, then 2-5, the second drawn from the first's checked
     end). Short clips keep one step each (seen live: two placings in a 5 s clip
-    lost an apple)."""
+    lost an apple). ``fixed``: the video model makes one clip length only, so each
+    counting part takes as many steps as fit (0-10 in 10 s clips: 1-3, 4-6, 7-9, 10);
+    an even split left 6 s parts the 10 s clips overran by 4 s each."""
     timed = _timed_lines(lyrics)
     lines = [(t, text) for t, text in timed if text and t < total]
     if not lines or total <= 0:
@@ -1486,7 +2043,7 @@ def lyric_parts(lyrics: str, total: float, clip_seconds: int) -> list[tuple[floa
         run_id = next(r for t, r in steps if t >= first - 1e-6)
         run = [t for t, r in steps if r == run_id and t >= first - 1e-6]
         after = [t for t, r in steps if r != run_id and t > first]
-        per = len(run) // -(-len(run) // most)  # even shares, the smaller one first
+        per = most if fixed else len(run) // -(-len(run) // most)  # even shares, the smaller one first
         while per >= 1:
             if per < len(run):
                 if run[per] - start <= clip_seconds:

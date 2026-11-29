@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import threading
 import time
 
@@ -81,10 +82,17 @@ class Worker:
     def _run_and_release(self, job: dict) -> None:
         try:
             self.run_one(job)
+            self._clean_deleted(job)
         finally:
             with self._lock:
                 self._running.pop(job["id"], None)
             self._wake.set()
+
+    def _clean_deleted(self, job: dict) -> None:
+        """A job that was still running when its project was deleted may have
+        written files afterwards: they go too."""
+        if job.get("project_id") and not self.repo.project_exists(job["project_id"]):
+            shutil.rmtree(self.engine.settings.projects_dir / str(job["project_id"]), ignore_errors=True)
 
     def _preview_loop(self) -> None:
         while not self._stop.is_set():
@@ -93,6 +101,7 @@ class Worker:
                 time.sleep(1.0)
                 continue
             self.run_one(job)
+            self._clean_deleted(job)
 
     def run_one(self, job: dict) -> None:
         self.repo.update_job(job["id"], status="running", message="Mulai…")

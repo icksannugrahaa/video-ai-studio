@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import math
 import os
@@ -25,18 +26,24 @@ from app.gates import COMPOSE_LOCK, VIDEO_WORKERS_KEY, VideoGate
 from app.pipeline import genres, media, planner, presets, rig, subtitles
 from app.pipeline.text import split_sentences
 from app.providers import ProviderClient, ProviderError
+from app.db import dumps
 from app.repo import Repo
 from app.security import SecretBox
 
 log = logging.getLogger("sav.engine")
-CLIP_ATTEMPTS = 3
+# Quality first (agreed with the user, 2026-11-29: development spends what a right video needs).
+CLIP_ATTEMPTS = 5  # provider failures (no clip came back); a wrong clip is retaken up to MAX_TAKES
+# Takes of one clip (the first included) while any check still finds something wrong: the row, what the
+# container holds, a placing out of time, a missing object or a broken seam. Each take is a billed clip.
+MAX_TAKES = 10
 # Back-off before retry 2 and 3: upstream rate limits / busy queues need time,
 # instant retries just fail the same way (seen live: CodeBuddy 429 bursts).
 CLIP_RETRY_DELAYS = (30, 90)
 # Back-off before asking the chat model about a last frame again: a skipped check let a
 # wrong first clip seed a whole chain (router accounts in cooldown, seen live).
-END_CHECK_DELAYS = (20, 60)
-KEYFRAME_TRIES = 3  # image-model attempts per keyframe before the clip goes without it
+END_CHECK_DELAYS = (15, 30, 60, 90)  # the vision model failing (seen: 403/404 bursts) is asked again
+STEP_CHECK_DELAYS = (5, 15, 30)
+KEYFRAME_TRIES = 10  # image-model attempts per keyframe before the clip goes without it
 UNCHECKED_NOTE = ("Frame terakhir belum dicek: model chat tidak menjawab. Periksa clip ini, "
                   "scene berikutnya dimulai dari frame terakhirnya.")
 NARRATION_TAIL = 0.4  # seconds of breathing room after the last sentence
@@ -95,6 +102,9 @@ def scene_transitions(scenes: list[dict], lengths: list[float], options: dict,
     return fades
 
 
+STOPPED = ("canceled", "missing")  # a job row is gone when its project was deleted
+MUSIC_EXPECTED_SECONDS = 240  # how long a song usually takes on the router (progress bar only)
+MUSIC_MAX_BYTES = 30 * 1024 * 1024  # same cap as an upload
 FLEX_SPEED = (0.93, 1.07)  # playback speed range a song-timed clip may get; more reads as slow-motion or rush
 MIN_FLEX_SCENE = 1.0  # seconds; a plan squeezing a scene below this is not used
 FLEX_DRIFT = 0.5  # seconds a cut may land off its lyric line (agreed with the user, 2026-11-12)
@@ -126,6 +136,11 @@ def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, f
             speed = (length + fade_in) / active if active else 1.0
             if speed < FLEX_SPEED[0]:  # the closing clip is longer than the song: end it with the song
                 active, speed = length + fade_in, 1.0
+            elif speed > FLEX_SPEED[1]:
+                # seen live: a 10 s closing clip stretched over a 14 s outro played 1.4x slower and
+                # set its balls down seconds after their sung numbers; it keeps its timing and
+                # holds its last frame over the rest of the song instead
+                speed = FLEX_SPEED[1]
         else:
             # as close to the clip's own speed as keeps the cut within FLEX_DRIFT of
             # the lyric line; past that, as close as the speed range allows
@@ -245,7 +260,7 @@ class Engine:
 
     # ── plumbing ───────────────────────────────────────────────────────
     def _progress(self, job: dict, progress: float, message: str) -> None:
-        if self.repo.job_status(job["id"]) == "canceled":
+        if self.repo.job_status(job["id"]) in STOPPED:  # "missing": its project was deleted
             raise JobCanceled()
         self.repo.update_job(job["id"], progress=round(progress, 3), message=message)
 
@@ -263,7 +278,7 @@ class Engine:
     def run(self, job: dict) -> dict:
         handlers = {"plan": self.run_plan, "edit": self.run_edit, "render": self.run_render,
                     "regenerate": self.run_regenerate, "compose": self.run_compose,
-                    "music_prompt": self.run_music_prompt, "preview": self.run_preview}
+                    "music_prompt": self.run_music_prompt, "preview": self.run_preview, "music": self.run_music}
         if job["kind"] not in handlers:
             raise JobFailed(f"jenis job tidak dikenal: {job['kind']}")
         return handlers[job["kind"]](job)
@@ -285,6 +300,7 @@ class Engine:
             lyrics=lyrics, song_seconds=media.audible_end(music) if music else None,
             genre=project["options"].get("genre") or genres.DEFAULT,
             episode=episode_context(project["options"]), bible=fixed_bible(project["options"]),
+            fixed_clip=planner.fixed_clip(profile.get("video_model") or ""),
         )
         context = episode_context(project["options"])
         if context and context["number"] <= 1 and not (context["outline"] or {}).get("episodes") \
@@ -345,6 +361,122 @@ class Engine:
         self.repo.update_project(job["user_id"], project["id"], {"options": {"music_prompt": prompt}})
         return {"music_prompt": prompt}
 
+    # ── music made by the router ──────────────────────────────────────
+    def run_music(self, job: dict) -> dict:
+        """The project's song (or score) from the profile's music model, saved as
+        ``music.<ext>``. The router job id goes into the job payload the moment it
+        exists: after a restart (or a canceled wait) the same router job is polled
+        again instead of paying for a second song, and a submit whose answer was
+        lost is never sent again. A song project without scenes is planned next,
+        cut to the real length of the song."""
+        project, profile, client, _preset = self._context(job)
+        model = (profile.get("music_model") or "").strip()
+        if not model:
+            raise JobFailed("profil belum memilih model musik; pilih di Settings atau upload lagu manual")
+        payload = dict(job.get("payload") or {})
+        ws = Workspace(self.settings.projects_dir, project["id"])
+        canceled = lambda: self.repo.job_status(job["id"]) in STOPPED  # noqa: E731
+
+        def heard(status: str, seconds: float) -> None:
+            label = {"queued": "mengantre", "running": "sedang dibuat"}.get(status, status or "menunggu")
+            self._progress(job, 0.25 + 0.6 * min(1.0, seconds / MUSIC_EXPECTED_SECONDS),
+                           f"Model musik: lagu {label} ({int(seconds)} dtk)…")
+
+        try:
+            if payload.get("provider_job_id"):
+                self._progress(job, 0.25, "Menunggu lagu dari router…")
+                result = client.wait_music(payload["provider_job_id"], should_cancel=canceled, on_poll=heard)
+            elif payload.get("submitting"):
+                raise JobFailed("pengiriman lagu ke router terputus sebelum ada jawaban; lagu mungkin tetap dibuat. "
+                                "Cek router, lalu generate lagi atau upload lagu manual.")
+            else:
+                project = self._music_brief(job, project, profile, client)
+                opts = project["options"]
+                song = self._is_song(project)
+                payload.update(submitting=True, music_model=model)
+                self.repo.update_job(job["id"], payload_json=dumps(payload))
+
+                def keep(job_id: str) -> None:
+                    payload["provider_job_id"] = job_id
+                    self.repo.update_job(job["id"], payload_json=dumps(payload))
+
+                self._progress(job, 0.2, "Mengirim lagu ke model musik…")
+                result = client.generate_music(model, opts.get("music_prompt") or "",
+                                               lyrics=(opts.get("lyrics") or "") if song else "",
+                                               instrumental=not song, on_job=keep, should_cancel=canceled,
+                                               on_poll=heard)
+        except ProviderError as exc:
+            if exc.status == 499:
+                raise JobCanceled() from exc
+            if exc.status != 504 and payload.get("provider_job_id"):  # the router itself failed the song
+                payload["provider_failed"] = True
+                self.repo.update_job(job["id"], payload_json=dumps(payload))
+            raise
+        self._progress(job, 0.9, "Menyimpan lagu…")
+        name = self._save_song(job, ws, result.data)
+        payload["saved"] = True
+        self.repo.update_job(job["id"], payload_json=dumps(payload))
+        options = {"music_file": name, "music_mode": "generate", "plan_after_song": False}
+        self.repo.update_project(job["user_id"], project["id"], {"options": options})
+        seconds = media.audible_end(ws.path(name))
+        planned = False
+        if self._is_song(project) and not self.repo.scenes(project["id"]):
+            self.repo.create_job(job["user_id"], project["id"], "plan", {})
+            planned = True
+        log.info("project %s: song from %s saved (%.1fs)", project["id"], model, seconds)
+        return {"music_file": name, "music_model": model, "song_seconds": round(seconds, 1), "plan_queued": planned}
+
+    def _music_brief(self, job, project, profile, client) -> dict:
+        """The project with what the music model needs: lyrics + song prompt for a
+        song (written by the chat model when missing), a prompt for a score."""
+        opts = project["options"]
+        scenes = self.repo.scenes(project["id"])
+        if self._is_song(project):
+            if (opts.get("lyrics") or "").strip() and (opts.get("music_prompt") or "").strip():
+                return project
+            if not profile["chat_model"]:
+                raise JobFailed("profil belum memilih model chat untuk menulis lirik")
+            self._progress(job, 0.05, "Menulis lirik & prompt lagu…")
+            if scenes:
+                song = planner.song_plan(client, profile["chat_model"], title=project["title"], scenes=scenes,
+                                         language=project["language"])
+            else:
+                song = planner.song_from_idea(client, profile["chat_model"], idea=project["prompt"],
+                                              language=project["language"], seconds=int(project["target_seconds"]))
+            update = {"lyrics": song["lyrics"], "music_prompt": song["music_prompt"]}
+        else:
+            if (opts.get("music_prompt") or "").strip():
+                return project
+            if not scenes:
+                raise JobFailed("susun storyboard dulu: prompt musik instrumental dibuat dari scene")
+            self._progress(job, 0.05, "Menyusun prompt musik…")
+            update = {"music_prompt": planner.music_prompt(client, profile["chat_model"], title=project["title"],
+                                                           scenes=scenes, genre=opts.get("genre") or "")}
+        self.repo.update_project(job["user_id"], project["id"], {"options": update})
+        return {**project, "options": {**opts, **update}}
+
+    @staticmethod
+    def _save_song(job: dict, ws, data: bytes) -> str:
+        """Check the song and swap it in atomically; nothing is left behind on failure."""
+        if len(data) > MUSIC_MAX_BYTES:
+            raise JobFailed("file lagu dari router terlalu besar (maks 30 MB)")
+        part = ws.path("tmp", f"music_{job['id']}.part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            part.write_bytes(data)
+            try:
+                ext = media.audio_ext(part)
+            except media.MediaError as exc:
+                raise JobFailed(f"lagu dari router tidak bisa dipakai: {exc}") from exc
+            name = f"music{ext}"
+            for old in ws.root.glob("music.*"):
+                if old.name != name:
+                    old.unlink(missing_ok=True)
+            os.replace(part, ws.path(name))
+            return name
+        finally:
+            part.unlink(missing_ok=True)
+
     def run_compose(self, job: dict) -> dict:
         """Re-mix only (new music / volume / subtitle option): no clip is generated.
 
@@ -401,6 +533,7 @@ class Engine:
             language=project["language"], clip_seconds=self._clip_limit(profile),
             limit_seconds=int(preset["max_seconds"]), aspect=preset["aspect"], song=self._is_song(project),
             genre=opts.get("genre") or genres.DEFAULT,
+            fixed_clip=planner.fixed_clip(profile.get("video_model") or ""),
         )
         diff = self.repo.replace_scenes(project["id"], board["scenes"])
         # an edit instruction may change the bible on purpose, also in a later episode
@@ -423,7 +556,29 @@ class Engine:
         # The API bumps the scene version when queuing, so a resumed job does
         # not regenerate twice; rendering skips every up-to-date scene.
         project, profile, client, preset = self._context(job)
+        if job["payload"].get("only"):
+            return self._regenerate_only(job, project, profile, client, preset, int(job["payload"]["idx"]))
         return self._render(job, project, profile, client, preset, start=0.0)
+
+    def _regenerate_only(self, job, project, profile, client, preset, idx: int) -> dict:
+        """Make one scene's clip again and stop: no other unfinished scene is made,
+        nothing is narrated or merged (the final video waits for a render)."""
+        if not profile["video_model"]:
+            raise JobFailed("profil belum memilih model video")
+        scenes = self.repo.scenes(project["id"])
+        target = next((s for s in scenes if s["idx"] == idx), None)
+        if target is None:
+            raise JobFailed(f"scene {idx + 1} tidak ditemukan")
+        ws = Workspace(self.settings.projects_dir, project["id"])
+        self.repo.update_project(job["user_id"], project["id"], {"status": "rendering"})
+        try:
+            project = self._ensure_song(job, project, profile, client, scenes)
+            self._generate_clips(job, project, profile, client, preset, scenes, ws, 0.0, 0.95, only={target["id"]})
+        except Exception:
+            self.repo.update_project(job["user_id"], project["id"], {"status": "error"})
+            raise
+        self.repo.update_project(job["user_id"], project["id"], {"status": "planned"})
+        return {"scene": idx, "only": True}
 
     def _render(self, job, project, profile, client, preset, *, start: float) -> dict:
         if not profile["video_model"]:
@@ -475,9 +630,11 @@ class Engine:
         return self.repo.project(job["user_id"], project["id"]) or project
 
     # clips ------------------------------------------------------------
-    def _generate_clips(self, job, project, profile, client, preset, scenes, ws, p0, p1) -> None:
+    def _generate_clips(self, job, project, profile, client, preset, scenes, ws, p0, p1, only: set | None = None) -> None:
         todo_ids = {s["id"] for s in scenes if not (s["clip_status"] == "done" and s["clip_version"] == s["version"]
                                                      and s["clip_file"] and ws.path(s["clip_file"]).exists())}
+        if only is not None:  # one scene on its own: the scenes after it wait for a render
+            todo_ids &= only
         if not todo_ids:
             return
         continuity = bool(project["options"].get("continuity"))
@@ -505,6 +662,9 @@ class Engine:
             for scene in chain:
                 if stop.is_set():
                     return
+                if only is not None and scene["id"] not in only:
+                    remade = False  # never remade along with it: that is what "only this scene" means
+                    continue
                 if scene["id"] not in todo_ids:
                     if not remade or not self._seed_went_stale(project, scene, ws):
                         remade = False
@@ -528,12 +688,17 @@ class Engine:
                 try:
                     # A continuing counting shot starts and ends on frames drawn with
                     # the exact count, so one wrong clip is not carried into the next.
+                    compact = seed is not None and self._uses_counting_prompt(project, scene, ws)
                     drawn = (self._rig_frames(job, project, profile, client, chain, scene, ws, counting)
                              if seed is not None else None)
                     if drawn:
                         seed, last = drawn
+                    elif compact:
+                        last = None  # its own last frame is a hug, not a drawn row: no end frame to aim at
                     else:
                         seed, last = self._keyframes(job, project, profile, client, preset, scene, ws, seed)
+                    if compact:
+                        last = None
                     self._generate_one(job, project, profile, client, preset, scene, ws, seed, last)
                     self._retake_broken(job, project, profile, client, preset, scene, ws, seed, last)
                 except BaseException:
@@ -575,7 +740,12 @@ class Engine:
                 video = self._request_clip(job, project, profile, client, preset, scene, ws, seed, last)
                 name = f"clips/scene_{scene['idx']}_v{scene['version']}.{video.ext}"
                 ws.path(name).write_bytes(video.data)
-                media.duration(ws.path(name))  # validate it is a real video
+                self._keep_prompt(ws, name, video)
+                got = media.duration(ws.path(name))  # validate it is a real video
+                asked = self._clip_seconds(project, profile, scene, ws)
+                if abs(got - asked) > 1.0:
+                    # seen live: muse made 10 s clips for 6 s slots and the song ran 7 s ahead of the picture
+                    log.warning("scene %s: video model returned %.1fs, asked %ss", scene["idx"], got, asked)
                 self.repo.update_scene(scene["id"], clip_status="done", clip_file=name,
                                        clip_version=scene["version"], clip_error=None,
                                        clip_gen_seconds=round(time.monotonic() - started, 1), clip_attempts=attempt)
@@ -599,18 +769,27 @@ class Engine:
         raise JobFailed(f"Scene {scene['idx'] + 1} gagal: {last_error}")
 
     def _request_clip(self, job, project, profile, client, preset, scene, ws, seed, last=None):
+        seconds = self._clip_seconds(project, profile, scene, ws)
+        placings = []
+        if self._is_song(project):
+            start, end = self._scene_span(project, scene, ws)
+            placings = planner.placing_times(project["options"].get("lyrics") or "", start, end)
         parts = planner.clip_prompt_parts(project["options"], scene["visual_prompt"],
                                           sung=self._sung_during(project, scene, ws), seeded=seed is not None,
                                           previous=self._previous_shot(project, scene),
                                           correction=scene.get("correction") or "",
                                           ends_on_image=last is not None and seed is not None,
-                                          location=scene.get("location") or "")
+                                          location=scene.get("location") or "", placings=placings, seconds=seconds)
         limit = planner.prompt_limit(profile["video_model"])
         prompt = planner.fit_prompt(parts, limit)
+        compact = self._counting_prompt(project, scene, ws, seed, placings, seconds)
+        if compact:
+            prompt = compact
+            log.info("scene %s: compact counting prompt (%s chars)", scene["idx"], len(prompt))
+        sent = {"prompt": prompt, "compact": bool(compact)}
         full = planner.prompt_sizes(parts)[0]
         if len(prompt) < full:
             log.info("scene %s prompt trimmed %s -> %s chars (model limit %s)", scene["idx"], full, len(prompt), limit)
-        seconds = self._clip_seconds(project, profile, scene, ws)
 
         def waiting(busy: int, again: bool) -> None:
             self._progress(job, self.repo.job(job["id"])["progress"],
@@ -620,7 +799,51 @@ class Engine:
         with self.video_gate.slot(on_wait=waiting) as waited:
             if waited:
                 self._progress(job, self.repo.job(job["id"])["progress"], f"Scene {scene['idx'] + 1}: generate video…")
-            return self._generate_video(job, project, profile, client, preset, prompt, seconds, seed, last)
+            video = self._generate_video(job, project, profile, client, preset, prompt, seconds, seed, last)
+        video.sent = sent  # what was asked, kept next to the clip (see _keep_prompt)
+        return video
+
+    @staticmethod
+    def _keep_prompt(ws, name: str, video) -> None:
+        """The prompt a clip was made from, beside it: what the next shot starts from
+        depends on it (a compact counting clip ends in a hug), and it shows what was asked."""
+        sent = getattr(video, "sent", None)
+        if sent:
+            ws.path(f"{name}.json").write_text(json.dumps(sent, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def _made_compact(ws, clip_file: str | None) -> bool:
+        if not clip_file:
+            return False
+        try:
+            return bool(json.loads(ws.path(f"{clip_file}.json").read_text(encoding="utf-8")).get("compact"))
+        except (OSError, ValueError):
+            return False
+
+    def _counting_prompt(self, project, scene, ws, seed, placings, seconds) -> str | None:
+        """The short song-timed counting prompt (see :func:`planner.counting_clip_prompt`)
+        for a counting shot that starts on the previous clip; it ends in a hug, so the
+        next counting shot starts from one."""
+        if seed is None or not self._is_song(project) or not placings:
+            return None
+        start, end = self._scene_span(project, scene, ws)
+        words = planner.sung_numbers(project["options"].get("lyrics") or "", start, end)
+        prev = next((s for s in self.repo.scenes(project["id"]) if s["idx"] == scene["idx"] - 1), None)
+        from_hug = bool(prev and self._made_compact(ws, prev.get("clip_file")))  # how that clip really ended
+        return planner.counting_clip_prompt(project["options"], scene["visual_prompt"], placings=placings,
+                                            sung_numbers=words, from_hug=from_hug,
+                                            correction=scene.get("correction") or "", seconds=seconds)
+
+    def _uses_counting_prompt(self, project, scene, ws) -> bool:
+        """Whether a scene was (or will be) made with the compact counting prompt."""
+        if not (scene.get("continues") and project["options"].get("continuity") and self._is_song(project)):
+            return False
+        start, end = self._scene_span(project, scene, ws)
+        lyrics = project["options"].get("lyrics") or ""
+        placings = planner.placing_times(lyrics, start, end)
+        return bool(placings) and planner.counting_clip_prompt(
+            project["options"], scene["visual_prompt"], placings=placings,
+            sung_numbers=planner.sung_numbers(lyrics, start, end)) is not None
 
     def _generate_video(self, job, project, profile, client, preset, prompt, seconds, seed, last):
         return client.generate_video(
@@ -628,7 +851,7 @@ class Engine:
             seconds=seconds,
             aspect_ratio=preset["model_aspect"], image_png=seed, last_png=last if seed is not None else None,
             enable_audio=bool(project["options"].get("keep_clip_audio")),
-            should_cancel=lambda: self.repo.job_status(job["id"]) == "canceled",
+            should_cancel=lambda: self.repo.job_status(job["id"]) in STOPPED,
         )
 
     def _previous_shot(self, project: dict, scene: dict) -> str:
@@ -691,7 +914,7 @@ class Engine:
                 media.frame_at(clip, at, frame)
                 reply = self._ask_frame(job, profile, client, scene, frame,
                                         planner.end_question({"count": want, "noun": noun, "visible": []}),
-                                        delays=(5,))
+                                        delays=STEP_CHECK_DELAYS)
             except media.MediaError:
                 continue
             finally:
@@ -803,7 +1026,7 @@ class Engine:
             return None
         container = next(iter(checks.get("visible") or []), None)
         reply = self._ask_frame(job, profile, client, scene, after, planner.boxes_question(checks["noun"], container),
-                                delays=(5,))
+                                delays=STEP_CHECK_DELAYS)
         if reply is None:
             return None
         boxes = rig.parse_boxes(reply.get("objects"), width, height)
@@ -814,7 +1037,8 @@ class Engine:
         surface = rig.parse_boxes([reply.get("surface")], width, height)
         try:
             made = rig.build(after.read_bytes(), before.read_bytes(), boxes, holder[0] if holder else None,
-                             total=total, surface=surface[0] if surface else None)
+                             total=total, surface=surface[0] if surface else None,
+                             toward=planner.row_side(scene["visual_prompt"]))
             sample = ws.path("keyframes", f"rig_scene_{scene['idx']}_full.png")
             sample.parent.mkdir(parents=True, exist_ok=True)
             sample.write_bytes(rig.compose(made, made.capacity))
@@ -846,10 +1070,10 @@ class Engine:
             width, height = preset["width"], preset["height"]
             size = "1536x1024" if width > height else "1024x1536" if height > width else "1024x1024"
             seed = self._keyframe(job, profile, client, scene, ws, "start", checks, (width, height),
-                                  lambda: client.generate_image(profile["image_model"],
-                                                                planner.start_frame_prompt(
-                                                                    opts, shot, scene.get("location") or ""),
-                                                                size=size))
+                                  lambda fix="": client.generate_image(profile["image_model"],
+                                                                       planner.start_frame_prompt(
+                                                                           opts, shot, scene.get("location") or "")
+                                                                       + fix, size=size))
             if seed is None:
                 return None, None
         if not planner.moves_objects(shot):
@@ -865,8 +1089,8 @@ class Engine:
         except media.MediaError:
             return seed, None
         last = self._keyframe(job, profile, client, scene, ws, "end", checks, size,
-                              lambda: client.edit_image(profile["image_model"], seed,
-                                                        planner.end_frame_prompt(opts, shot)))
+                              lambda fix="": client.edit_image(profile["image_model"], seed,
+                                                               planner.end_frame_prompt(opts, shot) + fix))
         return seed, last
 
     def _keyframe(self, job, profile, client, scene, ws, kind: str, checks: dict, size: tuple[int, int],
@@ -880,11 +1104,12 @@ class Engine:
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = path.with_suffix(".raw")
         label = "awal" if kind == "start" else "akhir"
+        fix = ""  # what the last drawing got wrong, for the next try
         for attempt in range(1, KEYFRAME_TRIES + 1):
             self._progress(job, self.repo.job(job["id"])["progress"],
                            f"Scene {scene['idx'] + 1}: membuat frame {label} ({attempt}/{KEYFRAME_TRIES})…")
             try:
-                raw.write_bytes(make())
+                raw.write_bytes(make(fix))
                 media.fit_image(raw, path, *size)
             except ProviderError as exc:
                 if exc.status == 499:
@@ -904,9 +1129,9 @@ class Engine:
                 return path.read_bytes()
             log.info("scene %s %s keyframe attempt %s rejected: %s", scene["idx"], kind, attempt,
                      ", ".join(problems) if problems else "not checked")
-            path.unlink(missing_ok=True)
-            if problems is None:
-                break
+            if problems:
+                fix = " " + (planner.frame_fix_note(problems) or "")
+            path.unlink(missing_ok=True)  # unchecked (vision model down) is tried again too: a checked frame helps most
         log.warning("scene %s: no %s keyframe, clip made without it", scene["idx"], kind)
         return None
 
@@ -917,10 +1142,11 @@ class Engine:
         nothing. A last frame the chat model could not check is flagged on the scene
         (no retake is billed on a guess), and what a container holds is only noted.
 
-        A counted row that still ends wrong gets a third take, and when it is still
+        A counted row that still ends wrong gets more takes, up to ``MAX_TAKES`` in all, and when it is still
         wrong while the next shot starts from it, the render stops here (raises
         :class:`JobFailed`): seen live, a row of three where two belonged made every
-        later shot count wrong too, each one billed."""
+        later shot count wrong too, each one billed. The render also stops when the
+        next shot starts from a clip whose row or container count nobody could check."""
         prev = self._previous_clip(project, scene, ws)
         scenes = self.repo.scenes(project["id"])
         first = next(s for s in scenes if s["id"] == scene["id"])
@@ -928,16 +1154,23 @@ class Engine:
         checks = planner.sequence_checks(scenes, first) if self._counts_objects(project) else None
         notes: dict[str, list[str]] = {}
 
+        locked = bool(planner._STILL_CAMERA_RE.search(scene["visual_prompt"].split("START:")[0]))
+
         def flaws(clip: Path) -> tuple[Path, list[str] | None, float]:
             gap = media.seam_gap(prev, clip) if seed is not None and prev else 0.0
             found = self._end_state_problems(job, profile, client, scene, clip, checks)
             steps = self._step_problems(job, project, profile, client, scene, clip, ws)
             notes[clip.name] = steps
-            return clip, (None if found is None else found + steps), gap
+            # measured, no vision model needed: a locked shot that zoomed in hands a close-up to the next one
+            framing = [planner.ZOOM_FINDING] if locked and media.framing_drift(clip) > media.FRAMING_BREAK else []
+            if found is None and not framing:
+                return clip, None, gap
+            return clip, (found or []) + steps + framing, gap
 
         def rank(take) -> tuple:
+            # the row first (the next shot starts from it), then how much else is wrong, then the seam
             wrong = planner.blocking(take[1] or [])
-            return planner.row_wrong(wrong), bool(wrong), take[2]
+            return planner.row_wrong(wrong), len(take[1] or []), take[2]
 
         def note(take) -> str | None:
             if take[1] is None:
@@ -947,21 +1180,34 @@ class Engine:
 
         best = (ws.path(first["clip_file"]), [], 0.0)
         made: list[Path] = []
+        history: list[tuple] = []  # every take so far, the latest last: what the next one is told to fix
+        placings = []
+        if self._is_song(project):
+            start, end = self._scene_span(project, scene, ws)
+            placings = planner.placing_times(project["options"].get("lyrics") or "", start, end)
         try:
             best = flaws(best[0])
-            for extra in (1, 2):
-                wrong = planner.blocking(best[1] or [])
-                if (not wrong and best[2] <= media.SEAM_BREAK) or (extra == 2 and not planner.row_wrong(wrong)):
+            history.append(best)
+            for extra in range(1, MAX_TAKES):
+                if not (best[1] or []) and best[2] <= media.SEAM_BREAK:
                     break
                 self._progress(job, self.repo.job(job["id"])["progress"],
-                               f"Scene {scene['idx'] + 1} tidak sesuai, generate ulang"
-                               + (" sekali…" if extra == 1 else " lagi (jumlah masih salah)…"))
+                               f"Scene {scene['idx'] + 1} tidak sesuai, generate ulang "
+                               f"(take {extra + 1}/{MAX_TAKES})…")
                 self.repo.update_scene(scene["id"], clip_status="running")  # the UI must not show it as finished
-                video = self._request_clip(job, project, profile, client, preset, scene, ws, seed, last)
+                latest = history[-1]
+                fix = planner.retake_note(latest[1] or [], scene["visual_prompt"], placings=placings,
+                                          seam=seed is not None and latest[2] > media.SEAM_BREAK,
+                                          earlier=[t[1] or [] for t in history[:-1]])
+                told = "\n".join(x for x in (scene.get("correction"), fix) if x)
+                video = self._request_clip(job, project, profile, client, preset, {**scene, "correction": told}, ws,
+                                           seed, last)
                 name = f"clips/scene_{scene['idx']}_v{scene['version']}_retake{'' if extra == 1 else extra}.{video.ext}"
                 ws.path(name).write_bytes(video.data)
+                self._keep_prompt(ws, name, video)
                 made.append(ws.path(name))
                 take = flaws(ws.path(name))
+                history.append(take)
                 if rank(take) < rank(best):
                     best = take
         except ProviderError as exc:
@@ -978,10 +1224,12 @@ class Engine:
         for clip in [ws.path(first["clip_file"]), *made]:
             if clip != best[0]:
                 clip.unlink(missing_ok=True)
+                clip.with_name(clip.name + ".json").unlink(missing_ok=True)
         wrong = planner.blocking(best[1] or [])
         nxt = next((s for s in scenes if s["idx"] == scene["idx"] + 1), None)
         seeds_next = bool(nxt and nxt.get("continues") and project["options"].get("continuity"))
-        if seeds_next and best[1] is None and checks and checks.get("count"):
+        # what a container holds counts too: the next shot takes its objects from there
+        if seeds_next and best[1] is None and checks and (checks.get("count") or checks.get("held")):
             raise JobFailed(f"Scene {scene['idx'] + 1}: jumlah di frame terakhirnya belum bisa dicek (model vision "
                             "tidak menjawab). Render dihentikan supaya scene berikutnya tidak mulai dari hitungan "
                             "yang belum pasti; periksa scene ini, lalu lanjutkan render atau generate ulang.")
@@ -1078,6 +1326,8 @@ class Engine:
         timeline = self._song_timeline(project, ordered, ws)
         at = next(i for i, s in enumerate(ordered) if s["idx"] == scene["idx"])
         wanted = timeline[at] if timeline else float(scene["duration"])
+        if planner.fixed_clip(profile.get("video_model") or ""):
+            return limit  # it makes this length whatever is asked; the timeline adapts
         return max(min(math.ceil(wanted - 0.2), limit), planner.min_clip_seconds(limit))
 
     def _scene_span(self, project: dict, scene: dict, ws) -> tuple[float, float]:
@@ -1108,7 +1358,7 @@ class Engine:
         """Wait in small steps so a cancel request is honoured quickly."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if self.repo.job_status(job["id"]) == "canceled":
+            if self.repo.job_status(job["id"]) in STOPPED:
                 raise JobCanceled()
             time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
 
@@ -1208,7 +1458,9 @@ class Engine:
                 # incoming fade included: nothing held, nothing cut mid-motion
                 step = plan[n - 1]
                 active, lead = step["active"], 0.0
-                retime = clip_seconds if abs(step["speed"] - 1.0) > 0.005 else None
+                # the clip's own seconds at its planned speed; anything left (a closing clip
+                # shorter than the outro) is held on its last frame by normalize_clip
+                retime = round(step["active"] * step["speed"], 3) if abs(step["speed"] - 1.0) > 0.005 else None
                 try:
                     if active >= media.duration(ws.path(scene["clip_file"])) - 0.01:
                         active = None

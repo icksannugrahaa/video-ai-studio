@@ -2,7 +2,7 @@
 
 Create and edit AI videos for TikTok, Reels, Shorts, Facebook, X, and YouTube from a single prompt. The video is split into scenes, each scene is generated as a clip, then assembled together with narration (TTS) and synchronized subtitles, plus optional background music.
 
-The app has no AI of its own: each user supplies an **OpenAI-compatible endpoint + API key** (Sandroid AI Router is recommended, since it offers async video jobs, TTS, and model classification).
+The app has no AI of its own: each user supplies an **OpenAI-compatible endpoint + API key**. Any provider or router works; one that offers async video/music jobs, TTS, and a model list with `kind`/`capabilities` gets the most out of the app.
 
 <p>
   <img alt="CI" src="https://github.com/icksannugrahaa/video-ai-studio/actions/workflows/ci.yml/badge.svg">

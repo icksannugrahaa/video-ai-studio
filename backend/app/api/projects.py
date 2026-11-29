@@ -12,13 +12,14 @@ from pydantic import BaseModel, Field
 
 from app import backups
 from app.api.deps import current_user, services
-from app.pipeline import genres, planner, presets
+from app.pipeline import genres, media, planner, presets
 from app.providers import ProviderError
 
 router = APIRouter()
 MUSIC_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 MUSIC_MAX_BYTES = 30 * 1024 * 1024
-_FILE_RE = re.compile(r"^((final|preview)\.(mp4|srt)|clips/scene_\d+_v\d+(_retake)?\.mp4|music\.(mp3|wav|m4a|aac|ogg|flac))$")
+# a clip may be a retake: "_retake" (second take), "_retake2" … "_retake9" (third to tenth take)
+_FILE_RE = re.compile(r"^((final|preview)\.(mp4|srt)|clips/scene_\d+_v\d+(_retake\d*)?\.mp4|music\.(mp3|wav|m4a|aac|ogg|flac))$")
 _MEDIA_TYPES = {".srt": "text/plain; charset=utf-8", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
                 ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac"}
 
@@ -110,6 +111,37 @@ def _validate(svc, user: dict, data: dict) -> dict:
     return data
 
 
+_SONG_SECONDS: dict[str, tuple[int, float]] = {}  # music file -> (mtime, audible seconds); the editor polls
+
+
+def _song_seconds(root: Path, project: dict) -> float | None:
+    """Where the song's last sound ends (the video ends there too); ``None``
+    without a song file."""
+    opts = project["options"]
+    if not planner.is_song(opts) or not opts.get("music_file"):
+        return None
+    path = root / opts["music_file"]
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    hit = _SONG_SECONDS.get(str(path))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        seconds = round(media.audible_end(path), 1)
+    except (media.MediaError, OSError, ValueError):
+        return None
+    _SONG_SECONDS[str(path)] = (stamp, seconds)
+    return seconds
+
+
+def song_off_target(song_seconds: float | None, target_seconds: int) -> bool:
+    """Whether the song is far from the length the user asked for. Seen live
+    (project 19): a 60 s target kept a 44 s song made for the old 42 s target."""
+    return bool(song_seconds) and abs(song_seconds - target_seconds) > max(3.0, 0.1 * target_seconds)
+
+
 def _detail(svc, user: dict, project: dict) -> dict:
     scenes = svc.repo.scenes(project["id"])
     root = svc.settings.projects_dir / str(project["id"])
@@ -124,7 +156,11 @@ def _detail(svc, user: dict, project: dict) -> dict:
         # What the render adds around the visual prompt, so the editor can count while typing.
         own = len(scene["visual_prompt"].strip())
         scene.update(prompt_overhead=full - own, prompt_min_overhead=essential - own)
+    song_seconds = _song_seconds(root, project)
+    profile = svc.repo.profile(user["id"], project["profile_id"]) if project.get("profile_id") else None
     return {**project, "scenes": scenes, "files": files, "clips_ready": clips_ready, "prompt_limit": limit,
+            "song_seconds": song_seconds, "music_model": (profile or {}).get("music_model") or "",
+            "song_off_target": song_off_target(song_seconds, int(project["target_seconds"])),
             "active_job": active, "preview_job": svc.repo.latest_preview_job(project["id"]),
             "stats": _stats(svc, user, project, scenes),
             "jobs": [j for j in svc.repo.jobs_for_project(user["id"], project["id"], limit=8)
@@ -284,12 +320,15 @@ def update_project(project_id: int, body: ProjectPatch, user: dict = Depends(cur
 
 @router.delete("/projects/{project_id}")
 def delete_project(project_id: int, user: dict = Depends(current_user), svc=Depends(services)):
+    """Delete the project completely: its scenes, jobs, clips, backups, song and
+    final video. A job still running is stopped first (a router job it waits for
+    keeps running there; nothing new is submitted). The worker removes whatever a
+    stopping job writes afterwards."""
     project = _project(svc, user, project_id)
-    if svc.repo.active_job(project["id"]):
-        raise HTTPException(409, "batalkan job yang berjalan dulu")
+    stopped = svc.repo.cancel_project_jobs(project["id"])
     svc.repo.delete_project(user["id"], project_id)
     shutil.rmtree(svc.settings.projects_dir / str(project_id), ignore_errors=True)
-    return {"ok": True}
+    return {"ok": True, "jobs_stopped": stopped}
 
 
 @router.put("/projects/{project_id}/scenes")
@@ -308,6 +347,9 @@ def put_scenes(project_id: int, body: ScenesBody, user: dict = Depends(current_u
 class PlanBody(BaseModel):
     reset: bool = False   # rebuild: clear every scene and result first (idea, lyrics and song stay)
     backup: bool = False  # with reset: snapshot the current result before clearing it
+    # with reset in song mode: write new lyrics for the target length and drop the old song; the
+    # storyboard waits for the new song (scenes are cut to the real song, not to a guess)
+    rewrite_song: bool = False
 
 
 @router.post("/projects/{project_id}/plan")
@@ -317,6 +359,8 @@ def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(cur
     if not project["prompt"].strip():
         raise HTTPException(400, "isi prompt / ide video dulu")
     body = body or PlanBody()
+    if body.reset and body.rewrite_song:
+        return _rewrite_song(svc, user, project, backup=body.backup)
     if body.reset:
         if svc.repo.active_job(project["id"]):
             raise HTTPException(409, "masih ada job berjalan untuk project ini")
@@ -326,7 +370,92 @@ def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(cur
         svc.repo.clear_scenes(project_id)
         backups.clear_results(root)
         svc.repo.update_project(user["id"], project_id, {"status": "draft"})
-    return _queue(svc, user, project, "plan")
+    job = _queue(svc, user, project, "plan")
+    if project["options"].get("plan_after_song"):  # planned by hand: the upload no longer has to
+        svc.repo.update_project(user["id"], project_id, {"options": {"plan_after_song": False}})
+    return job
+
+
+def _rewrite_song(svc, user: dict, project: dict, *, backup: bool) -> dict:
+    """Rebuild from a new song: lyrics for the target length first (nothing is
+    cleared when they cannot be written), then the old result and song go."""
+    project_id = project["id"]
+    if not planner.is_song(project["options"]):
+        raise HTTPException(400, "project ini tidak memakai lagu")
+    if svc.repo.active_job(project_id):
+        raise HTTPException(409, "masih ada job berjalan untuk project ini")
+    song = _song_from_idea(svc, user, project)
+    root = svc.settings.projects_dir / str(project_id)
+    if backup and svc.repo.scenes(project_id):
+        _backup(svc, user, project_id, "Sebelum tulis ulang lagu")
+    svc.repo.clear_scenes(project_id)
+    backups.clear_results(root)
+    for old in root.glob("music.*"):
+        old.unlink(missing_ok=True)
+    auto = project["options"].get("music_mode") == "generate" and _music_model(svc, user, project)
+    svc.repo.update_project(user["id"], project_id, {"status": "draft", "options": {
+        **project["options"], "music_style": "song", "music_mode": "generate" if auto else "external",
+        "music_file": "", "lyrics": song["lyrics"], "music_prompt": song["music_prompt"], "plan_after_song": not auto}})
+    if auto:  # the router makes the song, and the music job plans the storyboard after it
+        _queue(svc, user, _project(svc, user, project_id), "music")
+    return {**_detail(svc, user, _project(svc, user, project_id)), "song_rewritten": True, "music_started": bool(auto)}
+
+
+def _music_model(svc, user: dict, project: dict) -> str:
+    profile = svc.repo.profile(user["id"], project["profile_id"]) if project["profile_id"] else None
+    return ((profile or {}).get("music_model") or "").strip()
+
+
+@router.post("/projects/{project_id}/music-generate")
+def generate_music(project_id: int, user: dict = Depends(current_user), svc=Depends(services)):
+    """Job: the profile's music model makes the song (or score) through the router.
+    The model is checked against the router's catalog first; without a usable one
+    the project stays on the manual upload. A canceled or lost wait picks up the
+    same router job instead of paying for a new song."""
+    project = _project(svc, user, project_id)
+    if project["options"].get("music_mode") == "none":
+        raise HTTPException(400, "musik dimatikan untuk project ini")
+    profile = svc.repo.profile(user["id"], project["profile_id"]) if project["profile_id"] else None
+    if not profile:
+        raise HTTPException(400, "pilih profil provider dulu")
+    model = (profile.get("music_model") or "").strip()
+    if not model:
+        raise HTTPException(400, "profil belum memilih model musik; pilih di Settings atau upload lagu manual")
+    client = svc.client_factory(profile["base_url"], svc.box.decrypt(profile["api_key_enc"]))
+    try:
+        catalog = client.list_models()
+    except ProviderError as exc:
+        raise HTTPException(502, exc.message) from exc
+    if not any(m["id"] == model and (m["kind"] == "music" or "music" in m.get("capabilities", ()))
+               for m in catalog):
+        raise HTTPException(400, f"model musik {model} tidak tersedia di router; pilih ulang di Settings "
+                                 "atau upload lagu manual")
+    if svc.repo.active_job(project_id):
+        raise HTTPException(409, "masih ada job berjalan untuk project ini")
+    svc.repo.update_project(user["id"], project_id, {"options": {"music_mode": "generate"}})
+    payload = {}
+    last = next((j for j in svc.repo.jobs_for_project(user["id"], project_id, limit=20) if j["kind"] == "music"), None)
+    if last and last["status"] in ("canceled", "failed"):
+        old = last.get("payload") or {}
+        if old.get("provider_job_id") and not old.get("saved") and not old.get("provider_failed") \
+                and old.get("music_model") == model:
+            payload = {"provider_job_id": old["provider_job_id"], "music_model": model}  # same song, not paid twice
+    _queue(svc, user, _project(svc, user, project_id), "music", payload)
+    return _detail(svc, user, _project(svc, user, project_id))
+
+
+def _song_from_idea(svc, user: dict, project: dict, hint: str = "") -> dict:
+    """Timed lyrics + a song prompt written from the idea for the target length."""
+    profile = svc.repo.profile(user["id"], project["profile_id"]) if project["profile_id"] else None
+    if not profile or not profile["chat_model"]:
+        raise HTTPException(400, "profil provider / model chat belum diatur")
+    client = svc.client_factory(profile["base_url"], svc.box.decrypt(profile["api_key_enc"]))
+    try:
+        return planner.song_from_idea(client, profile["chat_model"], idea=project["prompt"],
+                                      language=project["language"], seconds=int(project["target_seconds"]),
+                                      hint=hint)
+    except (ProviderError, planner.PlanError) as exc:
+        raise HTTPException(502, getattr(exc, "message", None) or str(exc)) from exc
 
 
 # ── backups ────────────────────────────────────────────────────────────
@@ -385,17 +514,56 @@ def delete_backup(project_id: int, backup_id: str, user: dict = Depends(current_
     return {"ok": True}
 
 
+def _wrong_seeds(project: dict, scenes: list[dict]) -> dict[int, list[int]]:
+    """Finished scenes whose row ended on the wrong count while the next scene
+    starts from their last frame, each with the continuing scenes after it. Seen
+    live (project 19): a render stopped on "balls 5, seharusnya 4", Resume skipped
+    the finished scene and every later shot started from the wrong count."""
+    if not project["options"].get("continuity"):
+        return {}
+    ordered = sorted(scenes, key=lambda s: s["idx"])
+    out: dict[int, list[int]] = {}
+    for i, scene in enumerate(ordered[:-1]):
+        done = scene["clip_status"] == "done" and scene["clip_version"] == scene["version"]
+        if not done or not ordered[i + 1]["continues"] or planner.count_right(scene["clip_error"]):
+            continue
+        if not planner.row_wrong(planner.findings_of(scene["clip_error"])):
+            continue
+        chain = []
+        for later in ordered[i + 1:]:
+            if not later["continues"]:
+                break
+            chain.append(later["idx"])
+        out[scene["idx"]] = chain
+    return out
+
+
 @router.post("/projects/{project_id}/render")
 def render(project_id: int, body: RenderBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """``{}`` → estimate; ``{"confirm": true}`` → the render job. A finished scene
+    that ended on the wrong count and seeds the next one is made again first (with
+    what went wrong in its prompt), together with the scenes built on it."""
     project = _project(svc, user, project_id)
     scenes = svc.repo.scenes(project_id)
     if not scenes:
         raise HTTPException(400, "storyboard kosong — jalankan Plan dulu")
-    pending = [s["idx"] for s in scenes if not (s["clip_status"] == "done" and s["clip_version"] == s["version"])]
+    wrong = _wrong_seeds(project, scenes)
+    again = set(wrong) | {i for chain in wrong.values() for i in chain}
+    pending = sorted({s["idx"] for s in scenes if not (s["clip_status"] == "done" and s["clip_version"] == s["version"])}
+                     | again)
     estimate = {"clips_to_generate": len(pending), "scenes": len(scenes), "pending_idx": pending,
-                "total_seconds": round(sum(float(s["duration"]) for s in scenes), 1)}
+                "redo_idx": sorted(wrong), "total_seconds": round(sum(float(s["duration"]) for s in scenes), 1)}
     if not body.confirm:
         return {"estimate": estimate}
+    if svc.repo.active_job(project_id):
+        raise HTTPException(409, "masih ada job berjalan untuk project ini")
+    by_idx = {s["idx"]: s for s in scenes}
+    for idx, chain in wrong.items():
+        scene = by_idx[idx]
+        svc.repo.bump_scene(project_id, idx, planner.correction_note(scene["clip_error"], scene["visual_prompt"]))
+        for later in chain:
+            if by_idx[later]["clip_status"] == "done":
+                svc.repo.bump_scene(project_id, later)
     return {"estimate": estimate, "job": _queue(svc, user, project, "render")}
 
 
@@ -492,8 +660,15 @@ def generate_song(project_id: int, body: MusicPromptBody, user: dict = Depends(c
     return _detail(svc, user, _project(svc, user, project_id))
 
 
+class RegenerateBody(BaseModel):
+    # only this scene: no other unfinished scene is made and the final video is not merged; the
+    # scenes that continue from it still go back to "needs rebuild" (they start from its last frame)
+    only: bool = False
+
+
 @router.post("/projects/{project_id}/scenes/{idx}/regenerate")
-def regenerate(project_id: int, idx: int, user: dict = Depends(current_user), svc=Depends(services)):
+def regenerate(project_id: int, idx: int, body: RegenerateBody | None = None, user: dict = Depends(current_user),
+               svc=Depends(services)):
     """Make the scene again. What its last take got wrong goes into the next take's
     prompt, and the shots continuing from it are made again too: each starts from
     the last frame of the one before, so they would keep the old mistake."""
@@ -504,7 +679,7 @@ def regenerate(project_id: int, idx: int, user: dict = Depends(current_user), sv
     scene = next((s for s in scenes if s["idx"] == idx), None)
     if scene is None:
         raise HTTPException(404, "scene tidak ditemukan")
-    svc.repo.bump_scene(project_id, idx, planner.correction_note(scene["clip_error"]))
+    svc.repo.bump_scene(project_id, idx, planner.correction_note(scene["clip_error"], scene["visual_prompt"]))
     chain = [idx]
     if project["options"].get("continuity"):
         for later in scenes[scenes.index(scene) + 1:]:
@@ -512,7 +687,7 @@ def regenerate(project_id: int, idx: int, user: dict = Depends(current_user), sv
                 break
             svc.repo.bump_scene(project_id, later["idx"])
             chain.append(later["idx"])
-    return _queue(svc, user, project, "regenerate", {"idx": idx, "scenes": chain})
+    return _queue(svc, user, project, "regenerate", {"idx": idx, "scenes": chain, "only": bool(body and body.only)})
 
 
 @router.post("/projects/{project_id}/music")
@@ -531,7 +706,22 @@ async def upload_music(project_id: int, file: UploadFile = File(...), user: dict
         old.unlink(missing_ok=True)
     (root / f"music{ext}").write_bytes(data)
     svc.repo.update_project(user["id"], project_id, {"options": {**project["options"], "music_file": f"music{ext}", "music_mode": "external"}})
-    return _detail(svc, user, _project(svc, user, project_id))
+    started = _plan_after_song(svc, user, project_id)
+    return {**_detail(svc, user, _project(svc, user, project_id)), "plan_started": started}
+
+
+def _plan_after_song(svc, user: dict, project_id: int) -> bool:
+    """A rebuild that wrote new lyrics left the storyboard for the new song: the
+    upload of that song plans it. Nothing is queued while a job runs or without a
+    profile (the user can still plan by hand)."""
+    project = _project(svc, user, project_id)
+    if not project["options"].get("plan_after_song"):
+        return False
+    if svc.repo.scenes(project_id) or svc.repo.active_job(project_id) or not project["profile_id"]:
+        return False
+    svc.repo.update_project(user["id"], project_id, {"options": {"plan_after_song": False}})
+    _queue(svc, user, project, "plan")
+    return True
 
 
 @router.delete("/projects/{project_id}/music")

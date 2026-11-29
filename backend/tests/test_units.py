@@ -610,6 +610,7 @@ def test_prompt_limit_follows_the_video_model():
     assert planner.prompt_limit("dreamina/seedance-2.0-mini") == 4000
     assert planner.prompt_limit("seedance-2.0-fast") == 4000
     assert planner.prompt_limit("dreamina/seedance-2.5") == 15000
+    assert planner.prompt_limit("muse/muse-web-video") == 20000
     assert planner.prompt_limit("veo-3") is None and planner.prompt_limit("") is None
 
 
@@ -922,3 +923,503 @@ def test_container_counts_written_as_full_sentences_are_read_as_the_basket():
     assert planner.end_checks(empty)["held"] == {"basket": 0}
     hands = "START: x. ACTION: y. END: Bu Rani stands behind the table, empty hands lowered; exactly two apples in a row."
     assert "held" not in planner.end_checks(hands)
+
+
+def test_ffmpeg_run_detaches_stdin(monkeypatch):
+    # ffmpeg reads stdin for interactive keys; an inherited terminal stdin makes the
+    # OS stop the whole server with SIGTTIN when it runs in the background.
+    import subprocess
+
+    from app.pipeline import media
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(media, "ffmpeg_bin", lambda: "ffmpeg")
+    monkeypatch.setattr(media.subprocess, "run", fake_run)
+    media._run(["-i", "in.mp4", "out.mp4"])
+    assert calls and calls[0].get("stdin") is subprocess.DEVNULL
+
+
+def test_all_subprocess_calls_detach_stdin():
+    import ast
+    from pathlib import Path
+
+    app_dir = Path(__file__).resolve().parent.parent / "app"
+    spawners = {"run", "Popen", "call", "check_call", "check_output"}
+    missing = []
+    for path in app_dir.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            func = getattr(node, "func", None)
+            if not (isinstance(node, ast.Call) and isinstance(func, ast.Attribute)
+                    and func.attr in spawners and getattr(func.value, "id", None) == "subprocess"):
+                continue
+            stdin = next((kw.value for kw in node.keywords if kw.arg == "stdin"), None)
+            if not (isinstance(stdin, ast.Attribute) and stdin.attr == "DEVNULL"):
+                missing.append(f"{path.relative_to(app_dir)}:{node.lineno}")
+    assert not missing, "subprocess calls without stdin=subprocess.DEVNULL: " + ", ".join(missing)
+
+
+def test_end_checks_read_project_19_rows_and_empty_basket():
+    # seen live: "in a row starting at the far left" made "starting" a container, so the
+    # row was never counted, and "...the basket on a stool touching the right end of the
+    # table is empty" emptied the table instead of the basket
+    head = ("x. START: a. ACTION: b. END: Ibu Rina stands behind the long low pale-wood table right of centre; "
+            "exactly two large plush balls rest still in a row starting at the far left of the tabletop, a hand's "
+            "width apart; ")
+    some = head + ("exactly eight large plush balls lie side by side in one layer in a low open woven basket on a "
+                   "low wooden stool touching the right end of the table.")
+    assert planner.end_checks(some) == {"count": 2, "noun": "balls", "visible": ["basket"], "held": {"basket": 8},
+                                        "held_noun": "balls"}
+    empty = head + "the low open woven basket on a low wooden stool touching the right end of the table is empty."
+    checks = planner.end_checks(empty)
+    assert checks["count"] == 2 and checks["held"] == {"basket": 0}
+
+
+def test_a_colour_list_does_not_cut_a_count_from_its_basket():
+    # seen live (project 19): "red, yellow and blue" ended the count's words at "and",
+    # so ten balls in the basket were also asked for as ten balls lying in view
+    start = planner.start_checks(
+        "x. START: the tabletop is completely bare; exactly ten large plush balls, striped cheerful red, yellow and "
+        "blue, lie side by side in one layer in a low open woven basket on a low wooden stool touching the right end "
+        "of the table. ACTION: b. END: c.")
+    assert start["count"] is None and start["held"] == {"basket": 10}
+    # an "and" that starts a new object still ends the count
+    row = planner.end_checks("x. START: a. ACTION: b. END: exactly two large red apples in a row and a basket on "
+                             "the table.")
+    assert row["count"] == 2 and "held" not in row
+
+
+def test_an_article_before_empty_is_no_container():
+    # seen live (project 19): "behind the empty basket stool" asked whether a "the" was visible
+    end = planner.end_checks(
+        "x. START: a. ACTION: Ibu Sari takes one ball from the basket. END: Nia at the far right end one step behind "
+        "the empty basket stool; exactly ten "
+        "large soft-play balls rest in a row on the tabletop; the low open woven basket on a low stool touching the "
+        "right end of the counting table is empty.")
+    assert end == {"count": 10, "noun": "balls", "visible": ["basket"], "held": {"basket": 0}, "held_noun": "balls"}
+    assert planner.end_checks("x. START: a. ACTION: b. END: exactly two apples on the table, tray empty.")["held"] == \
+        {"tray": 0}
+
+
+_P19_SHOT = (
+    "Table; camera stays still. START: Ibu Sari stands behind the table; the tabletop is bare; exactly ten large "
+    "soft-play balls rest side by side in one layer inside the low open woven basket on a low stool touching the "
+    "right end of the counting table. ACTION: Ibu Sari takes one ball from the basket, places it at the far left end "
+    "of the tabletop; then takes one ball from the basket, places it directly to the right of the first ball. END: "
+    "exactly two large soft-play balls rest in a row on the tabletop; exactly eight large soft-play balls rest side "
+    "by side in one layer inside the low open woven basket on a low stool touching the right end of the counting "
+    "table.")
+
+
+def test_count_rule_spells_out_row_and_basket_after_every_placing():
+    # seen live (muse): with only START and END, the basket kept all its balls and the
+    # second ball appeared on the table without being taken from it
+    rule = planner.count_rule(_P19_SHOT)
+    assert "at the first frame no balls in the row and exactly ten in the basket" in rule
+    assert "after the first placing exactly one ball in the row and exactly nine in the basket" in rule
+    assert "from then until the last frame exactly two balls in the row and exactly eight in the basket" in rule
+    assert "visibly lifts out of the basket" in rule
+    assert rule in planner.clip_prompt({"bible_style": "3D"}, _P19_SHOT)
+    last = ("x. START: exactly eight large balls rest in a row on the tabletop; exactly two large balls rest in one layer inside the low open woven basket on a low stool. ACTION: Ibu Sari takes one ball from the basket, places it directly to the right of the eighth ball; then takes one ball from the basket, places it directly to the right of the ninth ball. END: exactly ten large balls rest in a row on the tabletop; the low open woven basket on a low stool touching the right end of the table is empty.")
+    assert "and the basket empty" in planner.count_rule(last)
+    assert planner.count_rule("x. START: a. ACTION: the cat naps. END: the cat sleeps.") == ""
+
+
+def test_count_rule_for_a_shot_that_only_holds_the_basket():
+    still = ("x. START: the tabletop is bare; exactly ten large balls lie in one layer inside the low open woven "
+             "basket on a low stool. ACTION: Ibu Sari waves. END: the tabletop is bare; exactly ten large balls lie "
+             "in one layer inside the low open woven basket on a low stool.")
+    rule = planner.count_rule(still)
+    assert rule.startswith("Exact count for the whole clip: exactly ten balls in the basket")
+    assert "no ball lies anywhere else in view" in rule
+
+
+def test_the_place_name_never_reaches_the_video_or_image_model():
+    # seen live (muse): "Kelas Cerah" in the prompt came out as a sign on the wall
+    options = {"bible_style": "3D", "bible_locations": "Kelas Cerah: a bright classroom with a long low table."}
+    prompt = planner.clip_prompt(options, _P19_SHOT, location="Kelas Cerah")
+    assert "a bright classroom with a long low table" in prompt and "Kelas Cerah" not in prompt
+    assert prompt.endswith(planner.NO_TEXT)
+    image = planner.start_frame_prompt(options, _P19_SHOT, location="Kelas Cerah")
+    assert "Kelas Cerah" not in image and planner.NO_TEXT in image
+
+
+def test_a_placing_scene_starts_before_its_first_sung_number():
+    # seen live (muse): a clip that opened on its sung "satu" set the ball down 2-3 s late
+    lyrics = ("[0:04] Ayo kita mulai belajar\n[0:10] Satu bola di atas meja\n[0:13] Dua bola warna ceria\n"
+              "[0:16] Tiga bola kita letakkan\n[0:19] Empat bola berjajar rapi")
+    move = "x. START: a. ACTION: Ibu Sari takes one ball from the basket, places it on the table. END: b."
+    scenes = [{"idx": 0, "duration": 10, "visual_prompt": "x. START: a. ACTION: she waves. END: b."},
+              {"idx": 1, "duration": 6, "visual_prompt": move}, {"idx": 2, "duration": 6, "visual_prompt": move}]
+    assert planner.song_lengths(scenes, lyrics, 22.0) == [8.5, 6.0, 7.5]
+    # placings land 1.5 s into each clip, and the prompt says so to the tenth of a second
+    assert planner.placing_times(lyrics, 8.5, 14.5) == [1.5, 4.5]
+    assert '1.5s "Satu bola di atas meja"; 4.5s "Dua bola warna ceria"' in planner.sung_direction(
+        {"lyrics": lyrics}, 8.5, 14.5)
+    # the scene before keeps a second after its own last placing
+    tight = "[0:05] Satu bola\n[0:06] Dua bola"
+    two = [{"idx": 0, "duration": 6, "visual_prompt": move}, {"idx": 1, "duration": 6, "visual_prompt": move}]
+    assert planner.song_lengths(two, tight, 12.0)[0] == 6.0
+    # a scene that moves nothing keeps its cut on the line
+    still = [{"idx": 0, "duration": 10, "visual_prompt": "x"}, {"idx": 1, "duration": 6, "visual_prompt": "y"}]
+    assert planner.song_lengths(still, lyrics, 16.0) == [10.0, 6.0]
+
+
+def test_the_closing_clip_holds_its_end_instead_of_playing_in_slow_motion():
+    from app.engine import FLEX_SPEED, flex_plan
+    # project 19: a 10 s closing clip for a 14 s outro used to play 1.4x slower
+    plan = flex_plan([6.0, 14.0], [0.5, 0.0], [(6.0, 6.0), (10.0, 10.0)])
+    assert plan[-1]["speed"] == FLEX_SPEED[1]
+    assert abs(sum(p["length"] for p in plan) - 20.0) < 0.01  # the video still ends with the song
+
+
+def test_count_rule_keeps_the_basket_on_its_stool():
+    # seen live (muse): the basket "on a low stool" sat on the tabletop and the stool stood empty
+    rule = planner.count_rule(_P19_SHOT)
+    assert ("The basket stands on a low stool touching the right end of the counting table for the whole clip, "
+            "never on the table") in rule and "the stool is never empty" in rule
+    loose = _P19_SHOT.replace(" on a low stool touching the right end of the counting table", "")
+    assert "The basket stays exactly where it is at the first frame" in planner.count_rule(loose)
+
+
+def test_one_layer_in_a_basket_counts_the_basket():
+    # seen live (project 19, third plan): "in one layer in a low open woven basket" made "layer" the container
+    shot = ("x. START: tabletop bare; exactly ten bright-yellow balls in one layer in a low open woven basket on a low "
+            "wooden stool touching the table's right end. ACTION: Bu Rina takes one bright-yellow ball from the "
+            "basket, places it on the far-left end of the tabletop. END: exactly one bright-yellow ball rests still on "
+            "the far-left side of the tabletop; exactly nine bright-yellow balls in one layer in a low open woven "
+            "basket on a low wooden stool touching the table's right end.")
+    assert planner.start_checks(shot)["held"] == {"basket": 10}
+    end = planner.end_checks(shot)
+    assert end["held"] == {"basket": 9} and end["visible"] == ["basket"]
+    rule = planner.count_rule(shot)
+    assert "exactly nine in the basket" in rule and "layer" not in rule.replace("one single layer", "")
+    assert "The basket stands on a low wooden stool touching the table's right end" in rule
+
+
+def test_planner_keeps_everyone_standing_and_the_row_within_reach():
+    # seen live (project 19): children "hands in laps" with no seat, the row starting at the far end of a
+    # long table from the basket, and a child standing right beside the basket
+    rules = planner._OBJECTS
+    assert "never \"hands in laps\"" in rules and "Everyone stands unless the location names a seat" in rules
+    assert "grows AWAY from the container" in rules and "within one arm's reach" in rules
+    assert "Nobody stands at the container's end" in rules
+    assert "never by pointing, touching the objects or raising fingers" in rules
+    assert "far left end" not in rules and "directly to the right of the first" not in planner._MANY_STEPS
+
+
+def test_row_side_reads_the_direction_the_action_names():
+    assert planner.row_side("x. START: a. ACTION: places it directly in front of her; then places one directly to "
+                            "the left of the first ball. END: b.") == -1
+    assert planner.row_side("x. START: a. ACTION: places it directly to the right of the second. END: b.") == 1
+    assert planner.row_side("x. START: a. ACTION: she waves. END: b.") is None
+    assert planner.row_side("x. START: a. ACTION: to the left of one, to the right of another. END: b.") is None
+
+
+def test_rig_follows_the_side_the_shot_names_for_a_new_row():
+    from app.pipeline import rig
+    # a whole new row beside a basket on the right: the old guess grew it toward the basket
+    a, b = (200, 100, 240, 140), (140, 100, 180, 140)
+    basket = (330, 80, 395, 160)
+    guessed = rig.build(_scene_png([a, b]), _scene_png([]), [a, b], basket, total=3)
+    assert guessed.slots[0][0] > a[0]
+    told = rig.build(_scene_png([a, b]), _scene_png([]), [a, b], basket, total=4, toward=-1)
+    assert [s[0] for s in told.slots] == [80, 20]  # left of the leftmost one, away from the basket
+
+
+_P19_PLAN4 = (
+    "Ruang Kelas Ceria, counting table; wide locked-off normal lens. START: Bu Sari behind table right half; tabletop "
+    "bare; exactly ten large bright play balls in a low open woven basket on a low wooden stool touching table right "
+    "end, all in one visible layer. ACTION: Bu Sari takes one ball from the basket, places it on the bare tabletop "
+    "directly in front of her; it rests still. She takes one ball from the basket, places it directly left of the "
+    "first; it rests still. END: exactly two large bright play balls rest in a row on the tabletop; exactly eight "
+    "large bright play balls in a low open woven basket on a low wooden stool touching table right end, all in one "
+    "visible layer.")
+
+
+def test_fourth_plan_of_project_19_reads_right():
+    # seen live: "directly left of the first" named no side, the basket's place took in "all in one visible
+    # layer", and the planner opened the shot with the location's name
+    assert planner.row_side(_P19_PLAN4) == -1
+    rule = planner.count_rule(_P19_PLAN4)
+    assert "The basket stands on a low wooden stool touching table right end for the whole clip" in rule
+    options = {"bible_style": "3D", "bible_locations": "Ruang Kelas Ceria: a bright classroom with a low table."}
+    prompt = planner.clip_prompt(options, _P19_PLAN4, location="Ruang Kelas Ceria")
+    assert "Kelas Ceria" not in prompt and "Shot: counting table; wide locked-off" in prompt
+    assert "Kelas Ceria" not in planner.start_frame_prompt(options, _P19_PLAN4, location="Ruang Kelas Ceria")
+    assert "Kelas Ceria" not in planner.end_frame_prompt(options, _P19_PLAN4)
+
+
+_P19_LYRICS = ("[Intro]\n[0:04] Ayo kita mulai belajar\n[0:07] Ibu guru tersenyum lebar\n[0:10] Satu bola di atas meja\n"
+               "[0:13] Dua bola warna ceria\n[0:16] Tiga bola kita letakkan\n[0:19] Empat bola berjajar rapi\n"
+               "[0:22] Lima bola sudah terlihat\n[0:25] Enam bola kita hitung lagi\n[0:28] Tujuh bola warnanya indah\n"
+               "[0:31] Delapan bola makin banyak\n[0:34] Sembilan bola hampir lengkap\n[0:37] Sepuluh bola semuanya\n"
+               "[Outro]")
+
+
+def test_a_fixed_length_video_model_gets_parts_that_fill_its_clip():
+    # seen live (muse): 10 s clips for 6 s parts put the song 7 s ahead of the picture
+    assert planner.fixed_clip("muse/muse-web-video") and not planner.fixed_clip("dreamina/seedance-2.0-mini")
+    assert planner.clip_limit("muse/muse-web-video", 5) == 10
+    parts = [(a, b) for a, b, _ in planner.lyric_parts(_P19_LYRICS, 43.5, 10, fixed=True)]
+    assert parts == [(0.0, 10.0), (10.0, 19.0), (19.0, 28.0), (28.0, 37.0), (37.0, 43.5)]
+    even = [(a, b) for a, b, _ in planner.lyric_parts(_P19_LYRICS, 43.5, 10)]
+    assert even == [(0.0, 10.0), (10.0, 16.0), (16.0, 22.0), (22.0, 31.0), (31.0, 43.5)]  # other models: unchanged
+
+
+def test_fixed_length_clips_stay_within_the_drift_of_the_song():
+    from app.engine import FLEX_DRIFT, flex_plan
+    slots = [8.5, 9.0, 9.0, 9.0, 8.019]
+    plan = flex_plan(slots, [0.25] * 4 + [0.0], [(10.0, 10.0)] * 5)
+    cut = line = 0.0
+    for step, slot in zip(plan[:-1], slots[:-1]):
+        cut, line = cut + step["length"], line + slot
+        assert abs(cut - line) <= FLEX_DRIFT + 0.4
+    assert abs(sum(p["length"] for p in plan) - sum(slots)) < 0.01
+
+
+def test_count_rule_keeps_every_object_one_colour():
+    red = _P19_SHOT.replace("large soft-play balls", "large bright-red play balls")
+    assert planner.count_rule(red).endswith("Every ball is the same large bright-red play ball: identical size, "
+                                            "shape and colour, and none of them ever takes another colour.")
+    assert "Each ball keeps exactly its own colour" in planner.count_rule(_P19_SHOT)
+    assert "ONE\n  named colour" in planner._OBJECTS and "never multicoloured" in planner._OBJECTS
+
+
+# ── music through the router ────────────────────────────────────────────
+def test_client_music_job_waits_through_a_busy_router_and_downloads_the_song():
+    import requests
+    session = mock.MagicMock()
+    session.request.side_effect = [
+        _resp(202, {"id": "m1", "object": "media.job", "status": "queued"}),
+        _resp(429, {"error": "busy"}),                       # polling only waits
+        requests.ConnectionError("restarting"),
+        _resp(200, {"status": "running"}),
+        _resp(200, {"status": "succeeded", "content_url": "/v1/media/jobs/m1/content"}),
+        _resp(200, content=b"ID3SONG"),
+    ]
+    client = ProviderClient("https://ai.example.com/v1", "sk", session=session)
+    seen, polls = [], []
+    with mock.patch("app.providers.client.time.sleep"):
+        result = client.generate_music("lyria-3.5", "cheerful kids song", lyrics="[0:04] Satu", on_job=seen.append,
+                                       on_poll=lambda status, secs: polls.append(status))
+    assert result.data == b"ID3SONG" and seen == ["m1"] and "running" in polls
+    first = session.request.call_args_list[0]
+    assert first.args[1] == "https://ai.example.com/v1/music/generations"
+    assert first.kwargs["json"] == {"model": "lyria-3.5", "prompt": "cheerful kids song", "instrumental": False,
+                                    "async": True, "lyrics": "[0:04] Satu"}
+    assert [c.args[0] for c in session.request.call_args_list].count("POST") == 1  # submitted once
+
+
+def test_client_music_submit_is_never_sent_twice():
+    import requests
+    session = mock.MagicMock()
+    session.request.side_effect = requests.Timeout("no answer")
+    client = ProviderClient("https://ai.example.com", "sk", session=session)
+    with pytest.raises(ProviderError) as err:
+        client.generate_music("lyria-3.5", "song")
+    assert not err.value.retryable and "mungkin tetap dibuat" in err.value.message
+    assert session.request.call_count == 1
+    session = mock.MagicMock()
+    session.request.side_effect = [_resp(403, {"error": {"message": "no music quota"}})]
+    client = ProviderClient("https://ai.example.com", "sk", session=session)
+    with pytest.raises(ProviderError) as err:
+        client.generate_music("lyria-3.5", "song", instrumental=True)
+    assert not err.value.retryable and session.request.call_count == 1
+    assert "lyrics" not in session.request.call_args.kwargs["json"]
+
+
+def test_client_music_failed_job_and_sync_answer():
+    session = mock.MagicMock()
+    session.request.side_effect = [_resp(202, {"id": "m2"}),
+                                   _resp(200, {"status": "failed", "error": {"status": 422, "message": "bad lyrics"}})]
+    client = ProviderClient("https://ai.example.com", "sk", session=session)
+    with mock.patch("app.providers.client.time.sleep"), pytest.raises(ProviderError) as err:
+        client.generate_music("m", "p")
+    assert err.value.status == 422 and not err.value.retryable and "musik" in err.value.message
+    session = mock.MagicMock()
+    session.request.side_effect = [_resp(200, {"data": [{"b64_json": "SUQzU09ORw==", "format": "mp3"}]})]
+    client = ProviderClient("https://ai.example.com", "sk", session=session)
+    result = client.generate_music("m", "p")
+    assert result.data == b"ID3SONG" and result.fmt == "mp3"
+
+
+def test_model_list_reads_capabilities():
+    session = mock.MagicMock()
+    session.request.return_value = _resp(200, {"data": [
+        {"id": "gemini-web", "kind": "chat", "capabilities": ["chat", "agentic", "music", "video"]},
+        {"id": "lyria-3.5", "kind": "music"},
+        {"id": "kimi", "kind": "chat", "capabilities": ["chat", "agentic"]},
+    ]})
+    models = ProviderClient("https://ai.example.com", "sk", session=session).list_models()
+    assert models[0]["capabilities"] == ["chat", "agentic", "music", "video"] and models[1]["capabilities"] == []
+    from app.api.profiles import _models_payload
+    fields = _models_payload(ProviderClient("https://ai.example.com", "sk", session=session))["by_field"]
+    assert fields["music"] == ["gemini-web", "lyria-3.5"]  # by kind or by capability
+    assert fields["video"] == ["gemini-web"] and "kimi" in fields["chat"] and "kimi" not in fields["music"]
+
+
+def test_old_profiles_table_gets_a_music_model_column(tmp_path):
+    import sqlite3
+    from app.db import Database
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE profiles (id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, base_url TEXT, "
+                 "api_key_enc TEXT, chat_model TEXT NOT NULL DEFAULT '', video_model TEXT NOT NULL DEFAULT '', "
+                 "tts_model TEXT NOT NULL DEFAULT '', tts_voice TEXT NOT NULL DEFAULT '', "
+                 "clip_seconds INTEGER NOT NULL DEFAULT 5, created_at INTEGER NOT NULL DEFAULT 0)")
+    conn.execute("INSERT INTO profiles(user_id, name, base_url, api_key_enc) VALUES(1, 'old', 'https://x', 'k')")
+    conn.commit()
+    conn.close()
+    Database(path)
+    row = sqlite3.connect(path).execute("SELECT music_model, image_model FROM profiles").fetchone()
+    assert row == ("", "")
+
+
+def test_a_generated_song_must_really_be_audio(tmp_path):
+    import shutil
+    import subprocess
+    from app.pipeline import media
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg missing")
+    song = tmp_path / "song.part"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=5", "-f", "mp3",
+                    str(song)], check=True, stdin=subprocess.DEVNULL)
+    assert media.audio_ext(song) == ".mp3"
+    junk = tmp_path / "junk.part"
+    junk.write_bytes(b"<html>quota exceeded</html>")
+    with pytest.raises(media.MediaError):
+        media.audio_ext(junk)
+    clip = tmp_path / "clip.part"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=4:size=64x64",
+                    "-f", "mp4", str(clip)], check=True, stdin=subprocess.DEVNULL)
+    with pytest.raises(media.MediaError):  # a video without sound is no song
+        media.audio_ext(clip)
+
+
+def test_retake_note_spells_out_where_the_take_went_wrong_and_keeps_the_shot():
+    note = planner.retake_note(["balls 5, seharusnya 4", "balls in basket 7, seharusnya 6"], _P19_SHOT,
+                               placings=[1.5, 4.5])
+    assert note.startswith("A previous take of this shot went wrong (5 balls instead of 4; 7 balls in basket "
+                           "instead of 6).")
+    assert "keep everything else (people, places, camera, objects and song) exactly as the shot describes" in note
+    assert "1 too many" in note and "exactly two placings happen" in note and "do not go back to the basket" in note
+    assert "At the last frame exactly four balls lie in the row" in note
+    assert "it was refilled" in note and "visibly holds exactly six at the last frame" in note
+    assert "the first ball lands at second 1.5; the second ball lands at second 4.5" in note
+    assert _P19_SHOT not in note  # the shot itself is never rewritten
+    few = planner.retake_note(["balls 1, seharusnya 2", "basket tidak terlihat"], _P19_SHOT)
+    assert "1 missing" in few and "no hand, arm or body covers it" in few
+    assert "The basket was out of view. It stays fully in the frame for the whole clip on a low stool" in few
+    late = planner.retake_note(["detik 3.0: balls 0, seharusnya 1"], _P19_SHOT)
+    assert "the placings ran late. By second 3.0 exactly one ball is already down." in late
+    seam = planner.retake_note([], _P19_SHOT, seam=True)
+    assert "did not start from the supplied image" in seam
+    again = planner.retake_note(["balls 3, seharusnya 2"], _P19_SHOT, earlier=[["balls 4, seharusnya 2"]])
+    assert "Earlier takes: 4 balls instead of 2." in again
+    assert planner.retake_note([], _P19_SHOT) is None and planner.retake_note(["apa ini"], _P19_SHOT) is None
+    assert planner.findings_of("Frame terakhir: balls 5, seharusnya 4, basket tidak terlihat · Tengah clip: "
+                               "detik 6.0: balls 7, seharusnya 9") == \
+        ["balls 5, seharusnya 4", "basket tidak terlihat", "detik 6.0: balls 7, seharusnya 9"]
+
+
+def test_a_counting_clip_is_told_what_to_do_after_its_last_placing():
+    # seen live (muse, project 19): two placings were done by second 5 of a 10 s clip and the teacher kept
+    # taking balls until there were eight
+    rule = planner.rest_rule(_P19_SHOT, placings=[1.5, 5.5], seconds=10)
+    assert rule.startswith("There are exactly two placings in this clip. The moment the second ball is set down "
+                           "(due by second 6.5, or earlier if the placings run early), the placing is over: from that "
+                           "moment to the last frame Ibu Sari steps half a step back")
+    assert rule.endswith("No further ball is taken, however much of the clip is left.")
+    assert "nobody reaches toward the basket or the balls again, and exactly two balls stay in the row." in rule
+    assert rule in planner.clip_prompt({"bible_style": "3D"}, _P19_SHOT) or \
+        planner.rest_rule(_P19_SHOT) in planner.clip_prompt({"bible_style": "3D"}, _P19_SHOT)
+    parts = planner.clip_prompt_parts({"bible_style": "3D"}, _P19_SHOT, placings=[1.5, 5.5], seconds=10)
+    assert rule in [t for t, _ in parts]
+    assert planner.rest_rule(_P19_SHOT).startswith("There are exactly two placings in this clip. The moment the "
+                                                    "second ball is set down, the placing is over")
+    assert planner.rest_rule(_P19_SHOT, placings=[1.5, 8.5], seconds=10) == ""  # no time left to fill
+    assert planner.rest_rule("x. START: a. ACTION: the cat naps. END: b.") == ""
+
+
+def test_a_song_timed_counting_clip_gets_its_whole_timeline():
+    # seen live (muse, project 19): numbers sung every 4 s, ten takes set the balls down every 2 s and filled
+    # the pause with one more ball, ending one over
+    line = planner.placing_timeline(_P19_SHOT, placings=[1.5, 5.5], seconds=10)
+    assert line.startswith("Timeline of this clip, second by second: 0–0.5 s: Ibu Sari stands with both hands "
+                           "lowered and sways to the beat; 0.5 s: Ibu Sari takes ONE ball from the basket; 1.5 s: "
+                           "sets it down at the far left end of the tabletop (the first ball: now one ball in the "
+                           "row, nine in the basket) and lets go; 1.5–4.5 s: Ibu Sari straightens up")
+    assert "5.5 s: sets it down directly to the right of the first ball (the second ball: now two balls in the row, " \
+           "eight in the basket) and lets go" in line
+    assert "5.5–10 s: Ibu Sari steps half a step back" in line
+    assert line.endswith("the hand goes into the basket twice and never more: a pause between two placings is a "
+                         "pause, never filled with another ball.")
+    assert line in planner.clip_prompt({"bible_style": "3D"}, _P19_SHOT) or \
+        line in [t for t, _ in planner.clip_prompt_parts({"bible_style": "3D"}, _P19_SHOT, placings=[1.5, 5.5],
+                                                         seconds=10)]
+    assert planner.placing_timeline(_P19_SHOT, placings=[1.5], seconds=10) == ""  # placings and steps disagree
+    assert planner.placing_timeline(_P19_SHOT) == ""                               # no song timing
+
+
+def test_compact_counting_prompt_times_each_placing_and_ends_in_a_hug():
+    # seen live (muse, project 19): the 8.5k-char rule prompt ended one ball over in 14 of 14 takes; this
+    # short form with a hug ending was right in 5 of 6
+    options = {"bible_style": "3D kids look", "bible_character": "Bu Rani: a teacher. Dita: a girl. Bimo: a boy."}
+    shot = ("x. START: Bu Rani stands behind the table; Dita and Bimo stand behind its left half. Exactly two large "
+            "red balls rest in a row on the table; exactly eight large red balls rest in a low open basket on the "
+            "low stool touching the right end of the table. ACTION: On Tiga, Bu Rani takes one ball from the basket "
+            "and places it directly to the left of the second. On Empat, she takes one ball from the basket and "
+            "places it directly to the left of the third. END: Exactly four large red balls rest in a row on the "
+            "table; exactly six large red balls rest in a low open basket on the low stool touching the right end "
+            "of the table.")
+    text = planner.counting_clip_prompt(options, shot, placings=[1.5, 5.5], sung_numbers=["Tiga", "Empat"])
+    assert len(text) < 2500
+    assert 'The song sings "Tiga" at second 1.5 and "Empat" at second 5.5.' in text
+    assert "Bu Rani takes ONE ball from the basket and sets it on the table directly to the left of the second " \
+           "as \"Tiga\" is sung (three on the table)." in text
+    assert "kneels between Dita and Bimo and puts one arm around each child" in text
+    assert "The clip ends with exactly FOUR large red balls on the table." in text
+    hug = planner.counting_clip_prompt(options, shot, placings=[1.5, 5.5], sung_numbers=["Tiga", "Empat"],
+                                       from_hug=True, correction="A previous take of this shot went wrong (5 balls "
+                                                                  "instead of 4). Fix only this")
+    assert "Bu Rani kneels behind the table between Dita and Bimo" in hug and "lets go, stands up" in hug
+    assert "A previous take went wrong (5 balls instead of 4). This take places exactly two balls" in hug
+    assert planner.counting_clip_prompt(options, shot, placings=[1.5], sung_numbers=["Tiga"]) is None
+    assert planner.counting_clip_prompt(options, "x. START: a. ACTION: b. END: c.", placings=[1],
+                                        sung_numbers=["x"]) is None
+    lyrics = "[0:10] Tiga bola di meja, ceria\n[0:14] Empat bola di meja\n[0:06] x"
+    assert planner.sung_numbers("[0:02] Satu bola\n[0:06] Dua bola\n[0:10] Tiga bola", 4.5, 12.5) == ["Dua", "Tiga"]
+    assert lyrics
+
+
+def test_framing_drift_tells_a_zoom_from_a_wide_shot(tmp_path):
+    import shutil
+    import subprocess
+    from app.pipeline import media
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg missing")
+    src = "testsrc2=size=320x180:rate=12:duration=3"
+    still = tmp_path / "still.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src, "-pix_fmt", "yuv420p", str(still)],
+                   check=True, stdin=subprocess.DEVNULL)
+    zoom = tmp_path / "zoom.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src, "-vf",
+                    "zoompan=z='1+on/12':d=1:s=320x180:fps=12", "-pix_fmt", "yuv420p", str(zoom)],
+                   check=True, stdin=subprocess.DEVNULL)
+    assert media.framing_drift(still) < media.FRAMING_BREAK < media.framing_drift(zoom)
+
+
+def test_a_zoomed_take_is_told_to_stay_wide():
+    note = planner.retake_note([planner.ZOOM_FINDING], _P19_SHOT)
+    assert "(the camera zoomed in)" in note and "keeps the wide framing of the first frame" in note
+    assert planner.findings_of("Frame terakhir: kamera zoom") == [planner.ZOOM_FINDING]
+    options = {"bible_character": "Ibu Sari: a teacher. Dita: a girl."}
+    shot = _P19_SHOT.replace("Ibu Sari takes", "Ibu Sari takes").replace("ACTION:", "ACTION:")
+    text = planner.counting_clip_prompt(options, shot, placings=[1.5, 5.5], sung_numbers=["Satu", "Dua"],
+                                        correction=note)
+    assert text and "this take stays in the wide shot of the first frame" in text

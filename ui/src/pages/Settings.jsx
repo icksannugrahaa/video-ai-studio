@@ -5,7 +5,7 @@ import { Button, CopyButton, Empty, timeAgo, useDialog, useToast } from '../comp
 import { useT, useI18n } from '../i18n.jsx';
 
 const EMPTY = { name: '', base_url: 'https://ai.sandroid.works', api_key: '', chat_model: '', video_model: '',
-  tts_model: '', image_model: '', vision_model: '', tts_voice: '', clip_seconds: 5 };
+  tts_model: '', image_model: '', vision_model: '', music_model: '', tts_voice: '', clip_seconds: 5 };
 
 // Clip lengths the video model accepts (mirrors planner.CLIP_RANGES): the render
 // keeps every clip inside them whatever is typed here.
@@ -131,7 +131,7 @@ function ProfileForm({ initial, onSaved, onCancel }) {
             <Button type="button" icon="refresh" loading={loadingModels} disabled={!canProbe} onClick={loadModels}>
               {models ? t('settings.reloadModels') : t('settings.loadModels')}
             </Button>
-            {models && <span className="faint small">Chat {models.chat.length} · Video {models.video.length} · TTS {models.tts.length} · Image {(models.image || []).length}</span>}
+            {models && <span className="faint small">Chat {models.chat.length} · Video {models.video.length} · TTS {models.tts.length} · Image {(models.image || []).length} · {t('common.music')} {(models.music || []).length}</span>}
           </div>
           {modelError && <div className="alert bad"><Icon name="alert" /><div>{modelError}</div></div>}
         </div></div>
@@ -149,6 +149,9 @@ function ProfileForm({ initial, onSaved, onCancel }) {
               options={models?.image} loading={loadingModels} onChange={set('image_model')} />
             <ModelSelect icon="eye" label={t('common.vision')} hint={t('settings.modelVisionHint')} value={form.vision_model}
               options={models?.chat} loading={loadingModels} onChange={set('vision_model')} />
+            <ModelSelect icon="music" label={t('common.music')}
+              hint={models && !(models.music || []).length ? t('settings.modelMusicNone') : t('settings.modelMusicHint')}
+              value={form.music_model} options={models?.music} loading={loadingModels} onChange={set('music_model')} />
           </div>
         </div></div>
 
@@ -242,6 +245,7 @@ export default function Settings() {
                   <span>TTS <b>{p.tts_model || '—'}</b></span>
                   {p.image_model && <span>Image <b>{p.image_model}</b></span>}
                   {p.vision_model && <span>Vision <b>{p.vision_model}</b></span>}
+                  {p.music_model && <span>{t('common.music')} <b>{p.music_model}</b></span>}
                 </div>
               </div>
               <div className="row">
