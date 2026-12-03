@@ -1147,9 +1147,11 @@ def _song_steps(app, client, fake_client, monkeypatch):
 @needs_ffmpeg
 def test_two_objects_placed_at_once_mid_clip_bill_one_retake(app, client, fake_client, monkeypatch):
     pid = _song_steps(app, client, fake_client, monkeypatch)
-    # end, then halfway between the placings (1.5 s: one apple, 4.5 s: two); the retake gets it right
+    # end, then halfway between the placings and just before the next (1.5 and 2.5 s: one apple, 4.5 and
+    # 5.5 s: two); the retake gets it right
     _answers(fake_client, monkeypatch, '{"count":3,"visible":{"basket":true}}', '{"count":2}', '{"count":2}',
-             '{"count":3,"visible":{"basket":true}}', '{"count":1}', '{"count":2}')
+             '{"count":2}', '{"count":2}',
+             '{"count":3,"visible":{"basket":true}}', '{"count":1}', '{"count":1}', '{"count":2}', '{"count":2}')
     scene = _rendered(client, app, pid)["scenes"][0]
     videos = _videos(fake_client)
     assert len(videos) == 2 and videos[0][2] == 11  # the song part, within Dreamina's 4-15 s
@@ -1161,12 +1163,13 @@ def test_two_objects_placed_at_once_mid_clip_bill_one_retake(app, client, fake_c
 def test_a_count_still_wrong_mid_clip_is_noted_apart_from_the_end(app, client, fake_client, monkeypatch):
     pid = _song_steps(app, client, fake_client, monkeypatch)
     ok_end = '{"count":3,"visible":{"basket":true}}'
-    # every take: the end is right, the first placing came early (two apples at 1.5 s)
-    _answers(fake_client, monkeypatch, *[ok_end, '{"count":2}', '{"count":2}'] * app_engine.MAX_TAKES)
+    # every take: the end is right, the first placing came early (two apples at 1.5 and 2.5 s)
+    _answers(fake_client, monkeypatch, *[ok_end, '{"count":2}', '{"count":2}', '{"count":2}', '{"count":2}']
+             * app_engine.MAX_TAKES)
     scene = _rendered(client, app, pid)["scenes"][0]
     assert len(_videos(fake_client)) == app_engine.MAX_TAKES  # a placing out of time is retaken too
     assert scene["clip_file"] == "clips/scene_0_v1.mp4"
-    assert scene["clip_error"] == "Tengah clip: detik 1.5: apples 2, seharusnya 1"
+    assert scene["clip_error"] == "Tengah clip: detik 1.5: apples 2, seharusnya 1, detik 2.5: apples 2, seharusnya 1"
     assert planner.count_right(scene["clip_error"])  # its end can still teach the rig
 
 
@@ -1741,3 +1744,63 @@ def test_a_song_timed_counting_shot_uses_the_compact_prompt_and_the_next_one_sta
     clips = settings.projects_dir / str(pid) / "clips"
     sent = json.loads((clips / "scene_1_v1.mp4.json").read_text())
     assert sent["compact"] and sent["prompt"] == prompts[1]
+
+
+@needs_ffmpeg
+def test_a_failing_vision_model_falls_back_to_the_next_one(app, client, fake_client, monkeypatch):
+    # seen live (project 19): one vision model failed 115 checks with 404/500/403 while another answered
+    _basket_board(fake_client, monkeypatch)
+    seen = []
+    plain = fake_client.chat
+
+    def chat(self, model, messages, temperature=0.7, max_tokens=4096):
+        if isinstance(messages[-1]["content"], list):
+            seen.append(model)
+            if model == "eye-broken":
+                raise ProviderError("not found", status=404)
+            return '{"count":2,"visible":{"basket":true}}'
+        return plain(self, model, messages, temperature, max_tokens)
+
+    monkeypatch.setattr(fake_client, "chat", chat)
+    project = _setup(client, continuity=True)
+    res = client.patch(f"/api/profiles/{project['profile_id']}",
+                       json={"vision_model": "eye-broken", "vision_fallbacks": " eye-good , eye-broken,eye-good "})
+    assert res.json()["vision_fallbacks"] == "eye-good,eye-broken"
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    scene = _rendered(client, app, project["id"])["scenes"][0]
+    assert seen[:2] == ["eye-broken", "eye-good"]       # the vision model first, then its fallback
+    assert "eye-broken" not in seen[2:]                   # the model that answered goes first after that
+    assert scene["clip_status"] == "done" and not scene["clip_error"]
+    too_many = client.patch(f"/api/profiles/{project['profile_id']}", json={"vision_fallbacks": "a,b,c,d,e"})
+    assert too_many.status_code == 422
+
+
+@needs_ffmpeg
+def test_a_provider_failure_on_a_retake_is_asked_again_not_the_end_of_retakes(app, client, fake_client, monkeypatch):
+    # seen live (project 19): one muse 504 on the first retake ended every retake, "after 1 take"
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, '{"count":3}', '{"count":2}', '{"count":3}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    real = fake_client.generate_video
+    state = {"n": 0}
+
+    def flaky(self, *a, **k):
+        state["n"] += 1
+        if state["n"] == 2:  # the first retake request fails once
+            raise ProviderError("muse timeout", status=504, retryable=True)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(fake_client, "generate_video", flaky)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
+    assert detail["scenes"][0]["clip_file"].endswith("_retake.mp4") and not detail["scenes"][0]["clip_error"]

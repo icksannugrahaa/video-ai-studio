@@ -707,7 +707,18 @@ def test_frames_between_placings_are_checked_with_room_for_a_late_hand():
             "one apple from the basket, places it right of the second. Then another. Then another. END: exactly five "
             "large red apples in a row on the table; a deep basket on a stool.")
     assert planner.row_counts(shot) == (2, 5, "apples")
-    assert planner.step_checks(shot, [0.0, 4.0, 8.0], 11.0) == [(2.0, 3, "apples"), (6.0, 4, "apples")]
+    assert planner.step_checks(shot, [0.0, 4.0, 8.0], 11.0) == [(2.0, 3, "apples"), (3.5, 3, "apples"),
+                                                                (6.0, 4, "apples"), (7.5, 4, "apples")]
+    # placings close together leave no room for a second look between them
+    assert planner.step_checks(shot, [0.0, 2.0, 4.0], 11.0) == [(1.0, 3, "apples"), (3.0, 4, "apples")]
+    # seen live (project 19): one ball split in two at 4.75 s, after the 3.5 s look, before "Dua" at 5.5 s
+    p19 = ("Table. START: Bu Rani stands behind the table. The tabletop is bare. Exactly ten large red balls lie "
+           "in a low open woven basket on the low stool. ACTION: takes one ball from the basket, places it in front "
+           "of her. Then takes one ball from the basket, places it directly left of the first. END: Exactly two "
+           "large red balls rest in a row on the table; exactly eight large red balls lie in a low open woven "
+           "basket on the low stool.")
+    assert planner.step_checks(p19, [1.5, 5.5], 10.0) == [(3.5, 1, "balls"), (5.0, 1, "balls")]
+    assert planner.step_problems(5.0, 1, "balls", {"count": 2}) == ["detik 5.0: balls 2, seharusnya 1"]
     assert planner.step_checks(shot, [0.0, 4.0], 11.0) == []  # the song does not give one line per step
     assert planner.step_problems(2.0, 3, "apples", {"count": 2}) == []  # the hand is a beat late
     assert planner.step_problems(2.0, 3, "apples", {"count": 4}) == ["detik 2.0: apples 4, seharusnya 3"]
@@ -1381,13 +1392,19 @@ def test_compact_counting_prompt_times_each_placing_and_ends_in_a_hug():
     assert len(text) < 2500
     assert 'The song sings "Tiga" at second 1.5 and "Empat" at second 5.5.' in text
     assert "Bu Rani takes ONE ball from the basket and sets it on the table directly to the left of the second " \
-           "as \"Tiga\" is sung (three on the table)." in text
+           "as \"Tiga\" is sung (three on the table, seven left in the basket)." in text
+    assert "(four on the table, six left in the basket)." in text
     assert "kneels between Dita and Bimo and puts one arm around each child" in text
-    assert "The clip ends with exactly FOUR large red balls on the table." in text
+    assert "The clip ends with exactly FOUR large red balls on the table and exactly SIX in the basket." in text
+    assert "one at a time with only one ball in hand, so the basket visibly holds one ball fewer" in text
+    assert "The basket stays on the low stool touching the right end of the table, fully in view" in text
+    assert "fingers" not in text  # this storyboard has nobody counting on fingers
     hug = planner.counting_clip_prompt(options, shot, placings=[1.5, 5.5], sung_numbers=["Tiga", "Empat"],
                                        from_hug=True, correction="A previous take of this shot went wrong (5 balls "
                                                                   "instead of 4). Fix only this")
     assert "Bu Rani kneels behind the table between Dita and Bimo" in hug and "lets go, stands up" in hug
+    assert ("The first frame shows exactly TWO large red balls in a row on the table; exactly EIGHT large red balls "
+            "lie side by side in the basket on the low stool touching the right end of the table") in hug
     assert "A previous take went wrong (5 balls instead of 4). This take places exactly two balls" in hug
     assert planner.counting_clip_prompt(options, shot, placings=[1.5], sung_numbers=["Tiga"]) is None
     assert planner.counting_clip_prompt(options, "x. START: a. ACTION: b. END: c.", placings=[1],
@@ -1423,3 +1440,25 @@ def test_a_zoomed_take_is_told_to_stay_wide():
     text = planner.counting_clip_prompt(options, shot, placings=[1.5, 5.5], sung_numbers=["Satu", "Dua"],
                                         correction=note)
     assert text and "this take stays in the wide shot of the first frame" in text
+
+
+def test_compact_prompt_tells_the_newest_finding():
+    options = {"bible_character": "Ibu Sari: a teacher. Dita: a girl."}
+    stale = planner.retake_note(["balls 7, seharusnya 2"], _P19_SHOT)
+    newest = planner.retake_note(["balls 3, seharusnya 2"], _P19_SHOT)
+    text = planner.counting_clip_prompt(options, _P19_SHOT, placings=[1.5, 5.5], sung_numbers=["Satu", "Dua"],
+                                        correction=f"{stale}\n{newest}")
+    assert "A previous take went wrong (3 balls instead of 2)." in text and "7 balls instead of 2" not in text
+
+
+def test_clips_longer_than_their_slot_are_cut_so_the_picture_keeps_up_with_the_song():
+    # seen live (project 19): fixed 10 s clips in 8 s slots put the picture 4-12 s behind the song
+    from app.engine import FLEX_DRIFT, FLEX_MAX_LAG, flex_plan
+    slots = [4.5, 8.0, 8.0, 8.0, 8.0, 9.5, 4.0, 13.479]
+    plan = flex_plan(slots, [0.2] * 7 + [0.0], [(10.0, 10.0)] * 8)
+    cut = line = 0.0
+    for step, slot in zip(plan[:-1], slots[:-1]):
+        cut, line = cut + step["length"], line + slot
+        assert cut - line <= FLEX_MAX_LAG and cut - line <= FLEX_DRIFT + 0.01
+    assert plan[-1]["length"] > 12  # the closing scene keeps its own length
+    assert abs(sum(p["length"] for p in plan) - sum(slots)) < 0.01

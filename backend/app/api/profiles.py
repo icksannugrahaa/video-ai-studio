@@ -22,8 +22,22 @@ class ProfileBody(BaseModel):
     image_model: str = Field(default="", max_length=200)
     vision_model: str = Field(default="", max_length=200)
     music_model: str = Field(default="", max_length=200)
+    # vision models tried in this order when the vision model fails (comma-separated, at most four)
+    vision_fallbacks: str = Field(default="", max_length=900)
     tts_voice: str = Field(default="", max_length=120)
     clip_seconds: int = Field(default=5, ge=2, le=30)
+
+    @field_validator("vision_fallbacks")
+    @classmethod
+    def _model_list(cls, value: str) -> str:
+        seen = []
+        for name in (value or "").split(","):
+            name = name.strip()
+            if name and name not in seen:
+                seen.append(name)
+        if len(seen) > 4:
+            raise ValueError("maksimal 4 model vision cadangan")
+        return ",".join(seen)
 
     @field_validator("base_url")
     @classmethod

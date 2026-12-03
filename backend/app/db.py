@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     image_model TEXT NOT NULL DEFAULT '',
     vision_model TEXT NOT NULL DEFAULT '',
     music_model TEXT NOT NULL DEFAULT '',
+    vision_fallbacks TEXT NOT NULL DEFAULT '',
     tts_voice TEXT NOT NULL DEFAULT '',
     clip_seconds INTEGER NOT NULL DEFAULT 5,
     created_at INTEGER NOT NULL
@@ -120,8 +121,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE profiles ADD COLUMN vision_model TEXT NOT NULL DEFAULT ''")
     if "music_model" not in profile_columns:  # songs made through the router (empty = upload by hand)
         conn.execute("ALTER TABLE profiles ADD COLUMN music_model TEXT NOT NULL DEFAULT ''")
-
-
+    if "vision_fallbacks" not in profile_columns:  # comma-separated vision models tried when the first one fails
+        conn.execute("ALTER TABLE profiles ADD COLUMN vision_fallbacks TEXT NOT NULL DEFAULT ''")
 _OPEN_CLOSE_LOCK = threading.Lock()
 
 

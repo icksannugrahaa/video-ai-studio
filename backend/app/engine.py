@@ -108,6 +108,10 @@ MUSIC_MAX_BYTES = 30 * 1024 * 1024  # same cap as an upload
 FLEX_SPEED = (0.93, 1.07)  # playback speed range a song-timed clip may get; more reads as slow-motion or rush
 MIN_FLEX_SCENE = 1.0  # seconds; a plan squeezing a scene below this is not used
 FLEX_DRIFT = 0.5  # seconds a cut may land off its lyric line (agreed with the user, 2026-11-12)
+# Past this lag the clip's tail is cut instead. Seen live (project 19, 2026-11-30): fixed 10 s muse clips in
+# 8 s slots kept their whole length, the picture fell 4-12 s behind the song ("Tiga" sung over two balls)
+# and the closing scene was squeezed to 1.6 s.
+FLEX_MAX_LAG = 1.0
 
 
 def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, float]]) -> list[dict] | None:
@@ -150,6 +154,11 @@ def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, f
             speed = min(max(1.0, low), high) if low <= high else 1.0
             speed = min(FLEX_SPEED[1], max(FLEX_SPEED[0], speed))
             length = speed * active - edges
+            if start + length > boundary + FLEX_MAX_LAG:
+                # too long even played faster: cut its tail so the cut lands just after the line
+                speed = 1.0
+                active = max(0.1, boundary + FLEX_DRIFT - start + edges)
+                length = active - edges
         if length < MIN_FLEX_SCENE:
             return None
         plan.append({"length": round(length, 3), "active": round(active, 3), "speed": round(speed, 4)})
@@ -255,6 +264,7 @@ class Engine:
         self.repo = repo
         self.box = box
         self.client_factory = client_factory
+        self._vision_ok: dict[int, str] = {}  # job id -> the vision model that answered last
         # every clip of every job goes through here: at most the admin's "max video workers" at once
         self.video_gate = VideoGate(lambda: self.repo.db.get_setting(VIDEO_WORKERS_KEY, "1"))
 
@@ -281,7 +291,10 @@ class Engine:
                     "music_prompt": self.run_music_prompt, "preview": self.run_preview, "music": self.run_music}
         if job["kind"] not in handlers:
             raise JobFailed(f"jenis job tidak dikenal: {job['kind']}")
-        return handlers[job["kind"]](job)
+        try:
+            return handlers[job["kind"]](job)
+        finally:
+            self._vision_ok.pop(job["id"], None)
 
     # ── plan / edit ────────────────────────────────────────────────────
     def run_plan(self, job: dict) -> dict:
@@ -873,7 +886,7 @@ class Engine:
         """What the clip's last frame lacks compared to its END. It seeds the next
         clip, so whatever is lost here stays lost. ``None`` when the chat model gave
         no usable answer after a few tries: unknown, never "fine"."""
-        if not checks or not (profile.get("vision_model") or profile["chat_model"]):
+        if not checks or not self._vision_models(profile):
             return []
         frame = clip.with_name(f"{clip.stem}_end.jpg")
         try:
@@ -899,7 +912,7 @@ class Engine:
         (song mode): a wrong count there is two objects placed at once or one lost,
         even when the end comes out right. Unanswered checks count as fine: a retake
         is never billed on a guess."""
-        if not self._is_song(project) or not (profile.get("vision_model") or profile["chat_model"]):
+        if not self._is_song(project) or not self._vision_models(profile):
             return []
         start, end = self._scene_span(project, scene, ws)
         placings = planner.placing_times(project["options"].get("lyrics") or "", start, end)
@@ -928,36 +941,57 @@ class Engine:
     def _frame_problems(self, job, profile, client, scene, frame: Path, checks: dict | None) -> list[str] | None:
         """Ask the vision model (else the chat model) what one frame shows against
         ``checks``; ``None`` when it gave no usable answer after a few tries."""
-        if not checks or not (profile.get("vision_model") or profile["chat_model"]):
+        if not checks or not self._vision_models(profile):
             return []
         reply = self._ask_frame(job, profile, client, scene, frame, planner.end_question(checks))
         return None if reply is None else planner.end_problems(checks, reply)
 
+    @staticmethod
+    def _vision_models(profile: dict) -> list[str]:
+        """Models that read frames, in the order they are tried: the vision model
+        (else the chat model), then the profile's fallbacks."""
+        out = []
+        for name in [profile.get("vision_model") or profile.get("chat_model") or "",
+                     *(profile.get("vision_fallbacks") or "").split(",")]:
+            name = name.strip()
+            if name and name not in out:
+                out.append(name)
+        return out
+
     def _ask_frame(self, job, profile, client, scene, frame: Path, question: str,
                    delays: tuple = None) -> dict | None:
-        """The vision model's (else the chat model's) JSON answer about one frame;
-        ``None`` when it gave no usable answer after a few tries."""
-        model = profile.get("vision_model") or profile["chat_model"]
-        if not model:
+        """A vision model's JSON answer about one frame; ``None`` when none gave a
+        usable answer after a few rounds. Each round tries every vision model in
+        turn, starting with the one that answered last in this job. Seen live
+        (project 19): 115 checks failed with 404/500/403 from one model while
+        another answered every frame right within seconds."""
+        models = self._vision_models(profile)
+        if not models:
             return None
+        good = self._vision_ok.get(job["id"])
+        if good in models:
+            models = [good] + [m for m in models if m != good]
         delays = END_CHECK_DELAYS if delays is None else delays
         mime = "image/png" if frame.suffix == ".png" else "image/jpeg"
         image = f"data:{mime};base64," + base64.b64encode(frame.read_bytes()).decode("ascii")
         for attempt in range(len(delays) + 1):
             if attempt:
                 self._sleep(job, delays[attempt - 1])
-            try:
-                reply = client.chat(model, [{"role": "user", "content": [
-                    {"type": "text", "text": question},
-                    {"type": "image_url", "image_url": {"url": image}}]}], temperature=0)
-                return planner.extract_json(reply)
-            except ProviderError as exc:
-                if exc.status == 499:
-                    raise
-                reason = f"provider {exc.status}"
-            except planner.PlanError:
-                reason = "no JSON answer"
-            log.warning("scene %s frame check attempt %s failed (%s)", scene["idx"], attempt + 1, reason)
+            for model in models:
+                try:
+                    reply = client.chat(model, [{"role": "user", "content": [
+                        {"type": "text", "text": question},
+                        {"type": "image_url", "image_url": {"url": image}}]}], temperature=0)
+                    answer = planner.extract_json(reply)
+                    self._vision_ok[job["id"]] = model
+                    return answer
+                except ProviderError as exc:
+                    if exc.status == 499:
+                        raise
+                    reason = f"provider {exc.status}"
+                except planner.PlanError:
+                    reason = "no JSON answer"
+                log.warning("scene %s frame check attempt %s failed (%s, %s)", scene["idx"], attempt + 1, model, reason)
         return None
 
     # counting rig -------------------------------------------------------
@@ -972,7 +1006,7 @@ class Engine:
         spots in the last second. It is skipped too when the shot counts what is
         left in the container, which the rig cannot take out."""
         counts = planner.row_counts(scene["visual_prompt"]) if self._counts_objects(project) else None
-        if not counts or not (profile.get("vision_model") or profile["chat_model"]):
+        if not counts or not self._vision_models(profile):
             return None
         first, final, noun = counts
         made = self._build_rig(job, project, profile, client, chain, scene, ws, state, noun)
@@ -1135,6 +1169,23 @@ class Engine:
         log.warning("scene %s: no %s keyframe, clip made without it", scene["idx"], kind)
         return None
 
+    def _retake_request(self, job, project, profile, client, preset, scene, ws, seed, last):
+        """One retake clip, asked again after a provider failure like a first take is.
+        Seen live (project 19, 2026-11-30): one muse 504 on the first retake ended all
+        retakes and the render stopped "after 1 take" four scenes in a row."""
+        failure = None
+        for attempt in range(1, CLIP_ATTEMPTS + 1):
+            try:
+                return self._request_clip(job, project, profile, client, preset, scene, ws, seed, last)
+            except ProviderError as exc:
+                if exc.status == 499 or not exc.retryable:
+                    raise
+                failure = exc
+                log.warning("scene %s retake request %s failed (%s)", scene["idx"], attempt, exc.status)
+                if attempt < CLIP_ATTEMPTS:
+                    self._sleep(job, CLIP_RETRY_DELAYS[min(attempt, len(CLIP_RETRY_DELAYS)) - 1])
+        raise failure
+
     def _retake_broken(self, job, project, profile, client, preset, scene, ws, seed, last=None) -> None:
         """A clip that left its seed or ends without what its shot promises gets one
         more (billed) try; the best take stays and what is still wrong is shown on
@@ -1180,6 +1231,7 @@ class Engine:
 
         best = (ws.path(first["clip_file"]), [], 0.0)
         made: list[Path] = []
+        halted = ""  # why the retakes stopped before MAX_TAKES, when a provider failure stopped them
         history: list[tuple] = []  # every take so far, the latest last: what the next one is told to fix
         placings = []
         if self._is_song(project):
@@ -1200,11 +1252,17 @@ class Engine:
                                           seam=seed is not None and latest[2] > media.SEAM_BREAK,
                                           earlier=[t[1] or [] for t in history[:-1]])
                 told = "\n".join(x for x in (scene.get("correction"), fix) if x)
-                video = self._request_clip(job, project, profile, client, preset, {**scene, "correction": told}, ws,
-                                           seed, last)
+                video = self._retake_request(job, project, profile, client, preset, {**scene, "correction": told},
+                                             ws, seed, last)
                 name = f"clips/scene_{scene['idx']}_v{scene['version']}_retake{'' if extra == 1 else extra}.{video.ext}"
                 ws.path(name).write_bytes(video.data)
                 self._keep_prompt(ws, name, video)
+                try:
+                    media.duration(ws.path(name))
+                except media.MediaError:  # a broken file is one take less, never the end of the retakes
+                    log.warning("scene %s retake %s unreadable", scene["idx"], extra + 1)
+                    ws.path(name).unlink(missing_ok=True)
+                    continue
                 made.append(ws.path(name))
                 take = flaws(ws.path(name))
                 history.append(take)
@@ -1213,7 +1271,9 @@ class Engine:
         except ProviderError as exc:
             if exc.status == 499:
                 raise JobCanceled() from exc
-            log.warning("scene %s retake failed", scene["idx"])
+            log.warning("scene %s retake failed (%s): %s", scene["idx"], exc.status, (exc.message or "")[:160])
+            # seen live (job 218): every retake got HTTP 530, and the message blamed the count after "1 take"
+            halted = f"; take berikutnya gagal dikirim (provider HTTP {exc.status}), lanjutkan render untuk mencoba lagi"
         except media.MediaError:
             log.warning("scene %s retake unreadable", scene["idx"])
         finally:
@@ -1235,8 +1295,8 @@ class Engine:
                             "yang belum pasti; periksa scene ini, lalu lanjutkan render atau generate ulang.")
         if planner.row_wrong(wrong) and seeds_next:
             raise JobFailed(f"Scene {scene['idx'] + 1}: jumlah masih salah setelah {len(made) + 1} take "
-                            f"({', '.join(f for f in wrong if planner.row_wrong([f]))}). Render dihentikan supaya "
-                            "scene berikutnya tidak ikut salah; periksa scene ini lalu generate ulang.")
+                            f"({', '.join(f for f in wrong if planner.row_wrong([f]))}{halted}). Render dihentikan "
+                            "supaya scene berikutnya tidak ikut salah; periksa scene ini lalu generate ulang.")
 
     def _seam(self, project: dict, scenes: list[dict], i: int, ws) -> int | None:
         """Frames of clip ``i`` to keep so it ends where the next, seeded clip
