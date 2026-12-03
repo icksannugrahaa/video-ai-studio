@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
 
-from app.pipeline import media
+from app import engine as app_engine
+from app.pipeline import media, planner
+from app.providers import ProviderError
 from tests.conftest import login, needs_ffmpeg
 
 
@@ -416,12 +419,13 @@ def test_clip_that_left_its_seed_is_retaken_once_and_the_closer_one_stays(app, c
 
 
 @needs_ffmpeg
-def test_worse_retake_is_dropped_and_clip_is_not_retried_again(app, client, fake_client, monkeypatch, settings):
+def test_a_seam_that_keeps_breaking_is_retaken_up_to_the_limit_and_the_closest_take_stays(app, client, fake_client,
+                                                                                          monkeypatch, settings):
     pid = _planned_chain(app, client, fake_client, monkeypatch, False, True)
     monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 40.0 if "_retake" in str(nxt) else 30.0)
     fake_client.calls = []
     scenes = _rendered(client, app, pid)["scenes"]
-    assert len(_videos(fake_client)) == 3
+    assert len(_videos(fake_client)) == 1 + app_engine.MAX_TAKES  # quality first: every take is tried
     assert scenes[1]["clip_file"] == "clips/scene_1_v1.mp4"
     assert not (settings.projects_dir / str(pid) / "clips" / "scene_1_v1_retake.mp4").exists()
 
@@ -440,8 +444,14 @@ def _answers(fake_client, monkeypatch, *replies):
 
     def chat(self, model, messages, temperature=0.7, max_tokens=4096):
         if isinstance(messages[-1]["content"], list):
+            if "bounding box" in messages[-1]["content"][0]["text"]:
+                fake_client.calls.append(("boxes", ""))
+                return fake_client.boxes_reply
             fake_client.calls.append(("look", messages[-1]["content"][1]["image_url"]["url"][:22]))
-            return queue.pop(0)
+            reply = queue.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         return plain(self, model, messages, temperature, max_tokens)
 
     monkeypatch.setattr(fake_client, "chat", chat)
@@ -465,27 +475,46 @@ def test_clip_ending_without_what_its_shot_promises_is_retaken_even_unseeded(app
 def test_end_state_still_wrong_after_the_retake_is_shown_on_the_scene(app, client, fake_client, monkeypatch):
     _basket_board(fake_client, monkeypatch)
     wrong = '{"count":2,"visible":{"basket":false}}'
-    _answers(fake_client, monkeypatch, wrong, wrong)
+    _answers(fake_client, monkeypatch, *[wrong] * app_engine.MAX_TAKES)
     pid = _setup(client, continuity=True)["id"]
     client.post(f"/api/projects/{pid}/plan")
     _run_jobs(app)
     fake_client.calls = []
     scene = _rendered(client, app, pid)["scenes"][0]
-    assert len(_videos(fake_client)) == 2  # never a third bill
+    assert len(_videos(fake_client)) == app_engine.MAX_TAKES  # retaken up to the limit, never beyond
     assert scene["clip_status"] == "done" and scene["clip_file"] == "clips/scene_0_v1.mp4"
     assert "basket tidak terlihat" in scene["clip_error"]
 
 
 @needs_ffmpeg
-def test_unreadable_answer_bills_no_retake(app, client, fake_client, monkeypatch):
+def test_unreadable_answer_bills_no_retake_but_flags_the_scene(app, client, fake_client, monkeypatch):
     _basket_board(fake_client, monkeypatch)
-    _answers(fake_client, monkeypatch, "maaf, saya tidak bisa melihat gambar")
+    _answers(fake_client, monkeypatch, *["maaf, saya tidak bisa melihat gambar"] * 6)
     pid = _setup(client, continuity=True)["id"]
     client.post(f"/api/projects/{pid}/plan")
     _run_jobs(app)
     fake_client.calls = []
     scene = _rendered(client, app, pid)["scenes"][0]
-    assert len(_videos(fake_client)) == 1 and not scene["clip_error"]
+    assert len(_videos(fake_client)) == 1
+    # asked again before giving up, then once more for the row count alone
+    assert len([c for c in fake_client.calls if c[0] == "look"]) == 6
+    assert scene["clip_status"] == "done" and scene["clip_error"] == app_engine.UNCHECKED_NOTE
+
+
+@needs_ffmpeg
+def test_end_check_asks_again_after_a_provider_error(app, client, fake_client, monkeypatch):
+    # Seen live: the chat model's accounts were all cooling down, the check was
+    # skipped and a first clip with three extra apples seeded the whole chain.
+    _basket_board(fake_client, monkeypatch)
+    _answers(fake_client, monkeypatch, ProviderError("busy", status=404),
+             '{"count":2,"visible":{"basket":false}}', '{"count":2,"visible":{"basket":true}}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    scene = _rendered(client, app, pid)["scenes"][0]
+    assert len(_videos(fake_client)) == 2
+    assert scene["clip_file"].endswith("_retake.mp4") and not scene["clip_error"]
 
 
 @needs_ffmpeg
@@ -819,3 +848,959 @@ def test_active_seconds_ignores_a_held_pose_and_normalize_drops_it(tmp_path):
                                preset="ultrafast", retime=2.2, active=2.0)
     assert abs(media.duration(out) - 2.2) < 0.15
     assert media.active_seconds(out) > 1.9      # the action now runs to the end instead of stalling
+
+
+_COUNT_START = ("Table; the camera stays still. START: Rani center-back; exactly one large red apple on the table; "
+                "exactly four in a basket on the table front-right edge. ACTION: the children look at the apple. "
+                "END: Rani center-back; exactly one large red apple on the table; exactly four in a basket on the "
+                "table front-right edge.")
+_COUNT_STEP = ("Table; the camera stays still. START: Rani center-back; exactly one large red apple on the table; "
+               "exactly four in a basket on the table front-right edge. ACTION: Rani takes one apple from the basket, "
+               "placing it right of the first. END: Rani center-back; exactly two large red apples in a row on the "
+               "table; exactly three in a basket on the table front-right edge.")
+
+
+def _keyframe_project(app, client, fake_client, monkeypatch, *replies):
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"], board["scenes"][1]["visual_prompt"] = _COUNT_START, _COUNT_STEP
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    queue = list(replies)
+    plain = fake_client.chat
+
+    def chat(self, model, messages, temperature=0.7, max_tokens=4096):
+        if isinstance(messages[-1]["content"], list):
+            if "bounding box" in messages[-1]["content"][0]["text"]:
+                fake_client.calls.append(("boxes", ""))
+                return fake_client.boxes_reply
+            fake_client.calls.append(("look", ""))
+            return queue.pop(0)
+        return plain(self, model, messages, temperature, max_tokens)
+
+    monkeypatch.setattr(fake_client, "chat", chat)
+    project = _setup(client, continuity=True)
+    client.patch(f"/api/profiles/{project['profile_id']}", json={"image_model": "gpt-image-2"})
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    return project["id"]
+
+
+@needs_ffmpeg
+def test_counting_step_gets_a_checked_end_keyframe_and_the_first_shot_a_start_keyframe(app, client, fake_client,
+                                                                                        monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    one, two = '{"count":1,"visible":{"basket":true}}', '{"count":2,"visible":{"basket":true}}'
+    # start keyframe, first clip's end, end keyframe, second clip's end
+    pid = _keyframe_project(app, client, fake_client, monkeypatch, one, one, two, two)
+    fake_client.calls = []
+    _rendered(client, app, pid)
+    images = [c[1] for c in fake_client.calls if c[0] == "image"]
+    assert images == ["generate", "edit"]  # first shot drawn, counting step edited from its first frame
+    videos = _videos(fake_client)
+    assert [v[4] for v in videos] == [True, True]  # both clips start on an image
+    assert fake_client.last_frames[0] is None and fake_client.last_frames[1][:8] == b"\x89PNG\r\n\x1a\n"
+    assert planner.ENDING_SHOT in videos[1][1] and planner.ENDING_SHOT not in videos[0][1]
+
+
+@needs_ffmpeg
+def test_end_keyframe_that_never_shows_the_count_is_left_out(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    one, two = '{"count":1,"visible":{"basket":true}}', '{"count":2,"visible":{"basket":true}}'
+    wrong = '{"count":3,"visible":{"basket":true}}'
+    # start keyframe, first clip's end, every end-keyframe try, second clip's end
+    tries = app_engine.KEYFRAME_TRIES
+    pid = _keyframe_project(app, client, fake_client, monkeypatch, one, one, *[wrong] * tries, two)
+    fake_client.calls = []
+    _rendered(client, app, pid)
+    assert [c[1] for c in fake_client.calls if c[0] == "image"] == ["generate"] + ["edit"] * tries
+    assert fake_client.last_frames == [None, None]  # the clip is made from its first frame alone
+    assert len(_videos(fake_client)) == 2
+
+
+@needs_ffmpeg
+def test_regenerate_feeds_the_findings_to_the_next_take_and_remakes_the_shots_after_it(app, client, fake_client,
+                                                                                         monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    pid = _planned_chain(app, client, fake_client, monkeypatch, False, True, True, False)
+    _rendered(client, app, pid)
+    repo = app.state.services.repo
+    second = next(s for s in repo.scenes(pid) if s["idx"] == 1)
+    repo.update_scene(second["id"], clip_error="Frame terakhir: apples 4, seharusnya 5")
+    fake_client.calls = []
+    assert client.post(f"/api/projects/{pid}/scenes/1/regenerate").status_code == 200
+    _run_jobs(app)
+    prompts = [v[1] for v in _videos(fake_client)]
+    assert len(prompts) == 2  # scene 2 and the scene continuing from it; not the first, not the new sequence
+    assert "shot 1" in prompts[0] and "4 apples instead of 5" in prompts[0]
+    assert "shot 2" in prompts[1] and "instead of" not in prompts[1]
+
+
+@needs_ffmpeg
+def test_frame_check_uses_the_vision_model_when_one_is_set(app, client, fake_client, monkeypatch):
+    _basket_board(fake_client, monkeypatch)
+    seen = []
+    plain = fake_client.chat
+
+    def chat(self, model, messages, temperature=0.7, max_tokens=4096):
+        if isinstance(messages[-1]["content"], list):
+            seen.append(model)
+            return '{"count":2,"visible":{"basket":true}}'
+        return plain(self, model, messages, temperature, max_tokens)
+
+    monkeypatch.setattr(fake_client, "chat", chat)
+    project = _setup(client, continuity=True)
+    client.patch(f"/api/profiles/{project['profile_id']}", json={"vision_model": "ag/gemini-3.8-flash-low"})
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    _rendered(client, app, project["id"])
+    assert seen and set(seen) == {"ag/gemini-3.8-flash-low"}
+
+
+@needs_ffmpeg
+def test_backup_restore_and_rebuild_from_scratch(app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    pid = _planned_chain(app, client, fake_client, monkeypatch, False, True)
+    _rendered(client, app, pid)
+    root = settings.projects_dir / str(pid)
+    before = client.get(f"/api/projects/{pid}").json()
+    old_clips = [s["clip_file"] for s in before["scenes"]]
+    assert all(old_clips) and (root / "final.mp4").exists()
+
+    made = client.post(f"/api/projects/{pid}/backups", json={"label": "versi pertama"}).json()
+    assert made["scenes"] == 2 and made["clips"] == 2 and made["has_final"] and made["label"] == "versi pertama"
+
+    # Rebuild from scratch with a backup: everything generated is gone, the plan runs again
+    monkeypatch.setattr(fake_client, "storyboard", _bible_board(False, True, True))
+    assert client.post(f"/api/projects/{pid}/plan", json={"reset": True, "backup": True}).status_code == 200
+    assert not (root / "final.mp4").exists() and not any((root / "clips").glob("*"))
+    _run_jobs(app)
+    rebuilt = client.get(f"/api/projects/{pid}").json()
+    assert len(rebuilt["scenes"]) == 3 and all(s["clip_status"] == "pending" for s in rebuilt["scenes"])
+    listed = client.get(f"/api/projects/{pid}/backups").json()
+    assert [b["label"] for b in listed] == ["Sebelum rebuild", "versi pertama"]
+
+    # Restore the first backup: the new scenes are replaced by the backed-up ones
+    restored = client.post(f"/api/projects/{pid}/backups/{made['id']}/restore").json()
+    assert [s["clip_file"] for s in restored["scenes"]] == old_clips
+    assert all(s["clip_status"] == "done" for s in restored["scenes"]) and "final.mp4" in restored["files"]
+    assert all((root / f).exists() for f in old_clips) and (root / "final.mp4").exists()
+
+    assert client.delete(f"/api/projects/{pid}/backups/{made['id']}").status_code == 200
+    assert len(client.get(f"/api/projects/{pid}/backups").json()) == 1
+    assert client.post(f"/api/projects/{pid}/backups/../x/restore").status_code != 200
+    import pytest as _pytest
+    from app import backups as _backups
+    for bad in ("..", "../1", "x" * 30, ""):
+        with _pytest.raises(_backups.BackupError):
+            _backups.load(root, bad)
+    assert client.post(f"/api/projects/{pid}/backups/20260101-000000-abcdef/restore").status_code == 404
+
+
+@needs_ffmpeg
+def test_rebuild_without_backup_just_clears(app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    pid = _planned_chain(app, client, fake_client, monkeypatch, False, True)
+    _rendered(client, app, pid)
+    client.post(f"/api/projects/{pid}/plan", json={"reset": True, "backup": False})
+    _run_jobs(app)
+    assert client.get(f"/api/projects/{pid}/backups").json() == []
+    assert all(s["clip_status"] == "pending" for s in client.get(f"/api/projects/{pid}").json()["scenes"])
+
+
+_RIG_SHOTS = (
+    "Table; the camera stays still. START: exactly one large red apple on the table; a deep basket on a stool. "
+    "ACTION: the children look at the apple. END: exactly one large red apple on the table; a deep basket on a stool.",
+    "Table; the camera stays still. START: exactly one large red apple on the table; a deep basket on a stool. "
+    "ACTION: Rani takes one apple from the basket, places it right of the first. END: exactly two large red apples "
+    "in a row on the table; a deep basket on a stool.",
+    "Table; the camera stays still. START: exactly two large red apples in a row on the table; a deep basket on a "
+    "stool. ACTION: Rani takes one apple from the basket, places it right of the second. END: exactly three large "
+    "red apples in a row on the table; a deep basket on a stool.",
+)
+
+
+@needs_ffmpeg
+def test_counting_shots_after_a_checked_one_start_and_end_on_frames_drawn_with_the_exact_count(
+        app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True, True)
+    for scene, shot in zip(board["scenes"], _RIG_SHOTS):
+        scene["visual_prompt"] = shot
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    monkeypatch.setattr(fake_client, "boxes_reply", '{"objects": [[500, 100, 560, 250]], "surface": null}')
+    # first clip's end, the rig's full row, second clip's end, third clip's end
+    _answers(fake_client, monkeypatch, '{"count":1}', '{"count":3}', '{"count":2}', '{"count":3}')
+    project = _setup(client, continuity=True)
+    pid = project["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls, fake_client.last_frames = [], []
+    _rendered(client, app, pid)
+    assert [c[4] for c in _videos(fake_client)] == [False, True, True]
+    assert fake_client.last_frames[0] is None
+    assert all(f and f[:8] == b"\x89PNG\r\n\x1a\n" for f in fake_client.last_frames[1:])
+    # the newest checked clip is asked first (its boxes do not match: one box for two apples), then the
+    # first clip's rig, already made, draws the rest
+    assert [c[0] for c in fake_client.calls].count("boxes") == 2
+    assert not [c for c in fake_client.calls if c[0] == "image"]  # no image model needed
+    keys = settings.projects_dir / str(pid) / "keyframes"
+    assert {p.name for p in keys.glob("scene_*_rig_*.png")} == {
+        "scene_1_v1_rig_start.png", "scene_1_v1_rig_end.png", "scene_2_v1_rig_start.png", "scene_2_v1_rig_end.png"}
+    # the third shot starts on the second one's drawn end, not on a frame of its clip
+    assert (keys / "scene_2_v1_rig_start.png").read_bytes() == (keys / "scene_1_v1_rig_end.png").read_bytes()
+
+
+@needs_ffmpeg
+def test_rig_waits_for_a_clip_whose_boxes_match_its_count(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True, True)
+    for scene, shot in zip(board["scenes"], _RIG_SHOTS):
+        scene["visual_prompt"] = shot
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    # two boxes: wrong for the first shot (one apple), right for the second (two)
+    monkeypatch.setattr(fake_client, "boxes_reply", '{"objects": [[500, 100, 560, 250], [500, 300, 560, 450]]}')
+    # first clip's end, second clip's end, the rig's full row, third clip's end
+    _answers(fake_client, monkeypatch, '{"count":1}', '{"count":2}', '{"count":3}', '{"count":3}')
+    project = _setup(client, continuity=True)
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    fake_client.last_frames = []
+    _rendered(client, app, project["id"])
+    assert fake_client.last_frames[:2] == [None, None]  # second shot: plain seeded clip, as before
+    assert fake_client.last_frames[2][:8] == b"\x89PNG\r\n\x1a\n"
+
+
+@needs_ffmpeg
+def test_a_model_clip_with_uneven_frame_stamps_is_slowed_without_stutter(tmp_path):
+    import subprocess
+    import numpy as np
+    src = tmp_path / "model.mp4"
+    # 24 frames a second stamped on a 60 fps clock, 50 and 33 ms apart in turn (as models deliver)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24:duration=4",
+                    "-vf", "setpts=(floor(N/2)*5/60+mod(N\\,2)*3/60)/TB", "-fps_mode", "passthrough",
+                    "-video_track_timescale", "60", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+                    "-pix_fmt", "yuv420p",
+                    str(src)], check=True)
+    assert media.frame_rate(src) == 24.0
+    out = media.normalize_clip(src, tmp_path / "o.mp4", width=128, height=72, fps=24, seconds=4.2,
+                               keep_audio=False, preset="ultrafast", retime=4.2)
+    raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(out), "-vf", "format=gray", "-f", "rawvideo", "-"],
+                         capture_output=True, check=True).stdout
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, 72 * 128).astype(int)
+    steps = np.abs(np.diff(frames, axis=0)).mean(axis=1)
+    repeats = np.flatnonzero(steps < np.median(steps) * 0.3)
+    # 5 % slower: in-between frames are blended, none repeated (seen live: 12 fps runs,
+    # then a repeat every 8th frame); only the held tail at the very end may repeat
+    assert all(i >= len(steps) - 3 for i in repeats)
+
+
+@needs_ffmpeg
+def test_seam_gap_reads_two_renders_of_one_detailed_picture_as_matching(tmp_path):
+    import subprocess
+    still = tmp_path / "a.mp4"
+    other = tmp_path / "b.mp4"
+    # the same fine pattern, shifted one pixel (a model re-rendering its seed)
+    for path, shift in ((still, 0), (other, 1)):
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        f"nullsrc=s=1280x720:d=0.5,geq=lum='128+120*sin((X+{shift})*1.3)*sin(Y*1.1)':cb=128:cr=128",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(path)], check=True)
+    assert media.seam_gap(still, other) < media.SEAM_BREAK
+
+
+@needs_ffmpeg
+def test_still_tail_measures_the_held_end_frame_by_frame(tmp_path):
+    import subprocess
+    clip = tmp_path / "held.mp4"
+    # moves for 1 s, then holds for 9 frames (0.375 s at 24 fps)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=black:s=128x72:r=24:d=1.375,geq=lum='128+100*sin((X+min(N,24)*6)/9)':cb=128:cr=128",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p", str(clip)], check=True)
+    assert media.still_tail(clip) == pytest.approx(9 / 24, abs=1.5 / 24)
+    from app.engine import MIN_CUT_TAIL, trimmed_end
+    assert trimmed_end(4.1, 4.1 - 0.35, 4.2, min_tail=MIN_CUT_TAIL) == pytest.approx(3.75)
+    assert trimmed_end(4.1, 4.1 - 0.05, 4.2, min_tail=MIN_CUT_TAIL) is None  # a frame or two: keep it
+
+
+_STEPS_SHOT = ("Table; the camera stays still. START: the tabletop is bare; a deep basket on a stool. ACTION: Rani takes "
+               "one apple from the basket, places it at the left end. Then she takes one apple from the basket, places "
+               "it right of the first. Then she takes one apple from the basket, places it right of the second. END: "
+               "exactly three large red apples in a row on the table; a deep basket on a stool.")
+
+
+def _song_steps(app, client, fake_client, monkeypatch):
+    board = _bible_board(False)
+    board["scenes"][0].update(visual_prompt=_STEPS_SHOT, duration=10)
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    login(client)
+    profile = client.post("/api/profiles", json={
+        "name": "router", "base_url": "https://ai.example.com", "api_key": "sk-test", "chat_model": "kimi",
+        "video_model": "dreamina/seedance-2.0-mini", "tts_model": "edge-tts", "clip_seconds": 30}).json()
+    pid = client.post("/api/projects", json={
+        "prompt": "Berhitung apel", "preset": "tiktok", "target_seconds": 10, "profile_id": profile["id"],
+        "options": {"continuity": True, "music_style": "song", "music_mode": "external",
+                    "lyrics": "[0:00] satu apel\n[0:03] dua apel\n[0:06] tiga apel\n[0:09] "}}).json()["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    return pid
+
+
+@needs_ffmpeg
+def test_two_objects_placed_at_once_mid_clip_bill_one_retake(app, client, fake_client, monkeypatch):
+    pid = _song_steps(app, client, fake_client, monkeypatch)
+    # end, then halfway between the placings and just before the next (1.5 and 2.5 s: one apple, 4.5 and
+    # 5.5 s: two); the retake gets it right
+    _answers(fake_client, monkeypatch, '{"count":3,"visible":{"basket":true}}', '{"count":2}', '{"count":2}',
+             '{"count":2}', '{"count":2}',
+             '{"count":3,"visible":{"basket":true}}', '{"count":1}', '{"count":1}', '{"count":2}', '{"count":2}')
+    scene = _rendered(client, app, pid)["scenes"][0]
+    videos = _videos(fake_client)
+    assert len(videos) == 2 and videos[0][2] == 11  # the song part, within Dreamina's 4-15 s
+    assert planner.ONE_AT_A_TIME in videos[0][1]
+    assert scene["clip_file"].endswith("_retake.mp4") and not scene["clip_error"]
+
+
+@needs_ffmpeg
+def test_a_count_still_wrong_mid_clip_is_noted_apart_from_the_end(app, client, fake_client, monkeypatch):
+    pid = _song_steps(app, client, fake_client, monkeypatch)
+    ok_end = '{"count":3,"visible":{"basket":true}}'
+    # every take: the end is right, the first placing came early (two apples at 1.5 and 2.5 s)
+    _answers(fake_client, monkeypatch, *[ok_end, '{"count":2}', '{"count":2}', '{"count":2}', '{"count":2}']
+             * app_engine.MAX_TAKES)
+    scene = _rendered(client, app, pid)["scenes"][0]
+    assert len(_videos(fake_client)) == app_engine.MAX_TAKES  # a placing out of time is retaken too
+    assert scene["clip_file"] == "clips/scene_0_v1.mp4"
+    assert scene["clip_error"] == "Tengah clip: detik 1.5: apples 2, seharusnya 1, detik 2.5: apples 2, seharusnya 1"
+    assert planner.count_right(scene["clip_error"])  # its end can still teach the rig
+
+
+@needs_ffmpeg
+def test_a_shot_placing_several_starts_on_the_previous_clip_and_gets_no_drawn_end(
+        app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[0]
+    board["scenes"][1]["visual_prompt"] = (
+        "Table; the camera stays still. START: exactly one large red apple on the table; a deep basket on a stool. "
+        "ACTION: Rani takes one apple from the basket, places it right of the first. Then she takes one apple from "
+        "the basket, places it right of the second. END: exactly three large red apples in a row on the table; a "
+        "deep basket on a stool.")
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    monkeypatch.setattr(fake_client, "boxes_reply", '{"objects": [[500, 100, 560, 250]], "surface": null}')
+    _answers(fake_client, monkeypatch, '{"count":1}', '{"count":3}', '{"count":3}')  # end 1, rig row, end 2
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls, fake_client.last_frames = [], []
+    _rendered(client, app, pid)
+    assert fake_client.last_frames == [None, None]  # no drawn end to drag the row into
+    keys = settings.projects_dir / str(pid) / "keyframes"
+    assert (keys / "scene_1_v1_rig_start.png").exists() and not (keys / "scene_1_v1_rig_end.png").exists()
+    assert planner.ONE_AT_A_TIME in _videos(fake_client)[1][1]
+
+
+@needs_ffmpeg
+def test_a_row_still_wrong_after_ten_takes_stops_the_render_before_the_next_shot(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    assert app_engine.MAX_TAKES == 10
+    _answers(fake_client, monkeypatch, *['{"count":3}'] * 10)
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "failed" and "jumlah masih salah setelah 10 take" in detail["jobs"][0]["message"]
+    assert len(_videos(fake_client)) == 10  # never more than ten, and the next shot is never billed
+    first, second = detail["scenes"]
+    assert first["clip_status"] == "done" and "apples 3, seharusnya 2" in first["clip_error"]
+    assert second["clip_status"] != "done"
+    assert len(list((app.state.services.settings.projects_dir / str(pid) / "clips").glob("scene_0_*.mp4"))) == 1
+
+
+@needs_ffmpeg
+def test_what_the_basket_holds_wrong_is_retaken_until_it_is_right(app, client, fake_client, monkeypatch):
+    board = _bible_board(False)
+    board["scenes"][0]["visual_prompt"] = (
+        "Table. START: exactly one large red apple on the table; exactly four large red apples in a low open woven "
+        "basket beside the table. ACTION: takes one apple from the basket, places it right of the first. END: exactly "
+        "two large red apples in a row on the table; exactly three large red apples in a low open woven basket "
+        "beside the table.")
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, '{"count":2,"visible":{"basket":true},"held":{"basket":4}}',
+             '{"count":2,"visible":{"basket":true},"held":{"basket":3}}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    scene = _rendered(client, app, pid)["scenes"][0]
+    assert len(_videos(fake_client)) == 2
+    assert scene["clip_file"].endswith("_retake.mp4") and not scene["clip_error"]
+    assert "4 apples in basket instead of 3" in _videos(fake_client)[1][1]
+
+
+@needs_ffmpeg
+def test_an_unanswered_end_check_falls_back_to_the_row_count(app, client, fake_client, monkeypatch):
+    _basket_board(fake_client, monkeypatch)
+    timeout = ProviderError("timeout", status=524)
+    # full question unanswered three times; the row alone is: three where two belong -> one retake
+    _answers(fake_client, monkeypatch, timeout, timeout, timeout, '{"count":3}',
+             '{"count":2,"visible":{"basket":true}}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    scene = _rendered(client, app, pid)["scenes"][0]
+    assert len(_videos(fake_client)) == 2
+    assert scene["clip_file"].endswith("_retake.mp4") and not scene["clip_error"]
+
+
+@needs_ffmpeg
+def test_a_counting_clip_nobody_could_check_stops_before_the_shot_it_seeds(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, *[ProviderError("timeout", status=524)] * 6)
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "failed" and "belum bisa dicek" in detail["jobs"][0]["message"]
+    assert len(_videos(fake_client)) == 1  # nothing billed on a count nobody saw
+    assert detail["scenes"][0]["clip_error"] == app_engine.UNCHECKED_NOTE
+
+
+@needs_ffmpeg
+def test_a_basket_count_nobody_could_check_stops_before_the_shot_it_seeds(app, client, fake_client, monkeypatch):
+    # seen live (project 19): the first shot only promised "ten balls in the basket", the
+    # vision model never answered, and every later shot started from that unknown basket
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = (
+        "Table; the camera stays still. START: the tabletop is bare; exactly ten large red apples lie in a deep "
+        "basket on a stool. ACTION: the children look at the basket. END: the tabletop is bare; exactly ten large "
+        "red apples lie in one layer in a deep basket on a stool.")
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[1]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, *[ProviderError("timeout", status=524)] * 6)
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "failed" and "belum bisa dicek" in detail["jobs"][0]["message"]
+    assert len(_videos(fake_client)) == 1  # the seeded shot is never billed
+    assert detail["scenes"][0]["clip_error"] == app_engine.UNCHECKED_NOTE
+
+
+def test_a_fixed_length_video_model_is_always_asked_for_its_length(settings):
+    # seen live (muse): 9, 6, 6, 9 and 10 s asked, every clip came back 10 s
+    from app.engine import Engine
+    from app.security import SecretBox
+    scene = {"id": 1, "idx": 0, "duration": 6.0}
+    repo = type("Repo", (), {"scenes": staticmethod(lambda project_id: [scene])})()
+    engine = Engine(settings, repo, SecretBox(settings.secret_key))
+    project = {"id": 1, "options": {}}  # no song: the planned duration is the slot
+    assert engine._clip_seconds(project, {"video_model": "muse/muse-web-video", "clip_seconds": 10}, scene, None) == 10
+    assert engine._clip_seconds(project, {"video_model": "other", "clip_seconds": 10}, scene, None) == 6
+
+
+def _song_project(client, app, settings, seconds: int):
+    """A planned song project (target 10 s) with an uploaded song of ``seconds``."""
+    import subprocess
+    pid = _setup(client)["id"]
+    client.post(f"/api/projects/{pid}/song", json={"hint": ""})
+    song = settings.data_dir / "song.mp3"
+    song.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    f"sine=frequency=440:duration={seconds}", str(song)], check=True)
+    client.post(f"/api/projects/{pid}/music", files={"file": ("song.mp3", song.read_bytes(), "audio/mpeg")})
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    return pid
+
+
+@needs_ffmpeg
+def test_detail_tells_when_the_song_is_far_from_the_target(app, client, fake_client, settings):
+    # seen live (project 19): a 60 s target kept the 44 s song of the old 42 s target, silently
+    pid = _song_project(client, app, settings, 16)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert 15.5 <= detail["song_seconds"] <= 16.5 and detail["song_off_target"]
+    client.patch(f"/api/projects/{pid}", json={"target_seconds": 16})
+    assert not client.get(f"/api/projects/{pid}").json()["song_off_target"]
+
+
+@needs_ffmpeg
+def test_rebuild_with_a_new_song_writes_lyrics_and_waits_for_the_song(app, client, fake_client, settings):
+    pid = _song_project(client, app, settings, 16)
+    root = settings.projects_dir / str(pid)
+    assert client.get(f"/api/projects/{pid}").json()["scenes"]
+    res = client.post(f"/api/projects/{pid}/plan", json={"reset": True, "backup": True, "rewrite_song": True})
+    assert res.status_code == 200 and res.json()["song_rewritten"]
+    detail = res.json()
+    assert detail["scenes"] == [] and detail["status"] == "draft" and detail["active_job"] is None
+    assert detail["options"]["music_file"] == "" and not list(root.glob("music.*"))
+    assert "Kucing kecil terbang tinggi" in detail["options"]["lyrics"]
+    assert detail["song_seconds"] is None
+    assert [b["label"] for b in client.get(f"/api/projects/{pid}/backups").json()] == ["Sebelum tulis ulang lagu"]
+
+
+@needs_ffmpeg
+def test_rebuild_with_a_new_song_clears_nothing_when_the_lyrics_fail(app, client, fake_client, settings,
+                                                                     monkeypatch):
+    pid = _song_project(client, app, settings, 16)
+    before = client.get(f"/api/projects/{pid}").json()
+    monkeypatch.setattr(planner, "song_from_idea", lambda *a, **k: (_ for _ in ()).throw(
+        ProviderError("busy", status=503)))
+    res = client.post(f"/api/projects/{pid}/plan", json={"reset": True, "rewrite_song": True})
+    assert res.status_code == 502
+    after = client.get(f"/api/projects/{pid}").json()
+    assert len(after["scenes"]) == len(before["scenes"]) and after["options"]["music_file"] == "music.mp3"
+
+
+def test_rebuild_with_a_new_song_needs_song_mode(app, client, fake_client):
+    pid = _setup(client)["id"]
+    res = client.post(f"/api/projects/{pid}/plan", json={"reset": True, "rewrite_song": True})
+    assert res.status_code == 400
+
+
+@needs_ffmpeg
+def test_a_full_clear_drops_the_song_without_a_backup(app, client, fake_client, settings):
+    # a rebuild that starts over with a new song does not have to keep a backup
+    pid = _song_project(client, app, settings, 16)
+    res = client.post(f"/api/projects/{pid}/plan", json={"reset": True, "backup": False, "rewrite_song": True})
+    assert res.status_code == 200 and res.json()["scenes"] == [] and res.json()["options"]["music_file"] == ""
+    assert not list((settings.projects_dir / str(pid)).glob("music.*"))
+    assert client.get(f"/api/projects/{pid}/backups").json() == []
+
+
+def _upload_song(client, settings, pid: int, seconds: int):
+    import subprocess
+    song = settings.data_dir / "new-song.mp3"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    f"sine=frequency=330:duration={seconds}", str(song)], check=True)
+    return client.post(f"/api/projects/{pid}/music", files={"file": ("new.mp3", song.read_bytes(), "audio/mpeg")})
+
+
+@needs_ffmpeg
+def test_the_new_song_builds_the_storyboard_by_itself(app, client, fake_client, settings):
+    # a rebuild always ends with a storyboard: with a new song it waits for the song, then plans
+    pid = _song_project(client, app, settings, 16)
+    client.post(f"/api/projects/{pid}/plan", json={"reset": True, "rewrite_song": True})
+    res = _upload_song(client, settings, pid, 10).json()
+    assert res["plan_started"] and res["active_job"]["kind"] == "plan"
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["scenes"] and detail["status"] == "planned" and not detail["options"]["plan_after_song"]
+    # a later upload (a fixed take of the same song) leaves the storyboard alone
+    assert not _upload_song(client, settings, pid, 10).json()["plan_started"]
+
+
+@needs_ffmpeg
+def test_planning_by_hand_cancels_the_plan_after_the_song(app, client, fake_client, settings):
+    pid = _song_project(client, app, settings, 16)
+    client.post(f"/api/projects/{pid}/plan", json={"reset": True, "rewrite_song": True})
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    assert not client.get(f"/api/projects/{pid}").json()["options"]["plan_after_song"]
+    assert not _upload_song(client, settings, pid, 10).json()["plan_started"]
+
+
+# ── songs made by the router's music model ─────────────────────────────
+def _auto_song_project(client, music_model="lyria-3.5", **options):
+    """A song project whose profile has a music model; no lyrics, no song, no scenes yet."""
+    login(client)
+    profile = client.post("/api/profiles", json={
+        "name": "router", "base_url": "https://ai.example.com", "api_key": "sk-test", "chat_model": "kimi",
+        "video_model": "seedance-2.5", "tts_model": "edge-tts", "music_model": music_model, "clip_seconds": 5}).json()
+    assert profile["music_model"] == music_model
+    return client.post("/api/projects", json={
+        "prompt": "Kucing astronot ke bulan", "preset": "tiktok", "target_seconds": 10, "profile_id": profile["id"],
+        "options": {"music_style": "song", "music_mode": "generate", **options}}).json()["id"]
+
+
+@needs_ffmpeg
+def test_auto_music_writes_lyrics_makes_the_song_then_plans_to_it(app, client, fake_client, settings):
+    pid = _auto_song_project(client)
+    detail = client.post(f"/api/projects/{pid}/music-generate").json()
+    assert detail["active_job"]["kind"] == "music" and detail["music_model"] == "lyria-3.5"
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    opts = detail["options"]
+    assert opts["music_file"] == "music.mp3" and opts["music_mode"] == "generate"
+    assert "Kucing kecil terbang tinggi" in opts["lyrics"]          # written by the chat model first
+    music = [c for c in fake_client.calls if c[0] == "music"]
+    assert len(music) == 1 and music[0][1] == "lyria-3.5" and "Kucing kecil" in music[0][3] and not music[0][4]
+    assert 7.5 <= detail["song_seconds"] <= 8.5
+    kinds = [j["kind"] for j in detail["jobs"]]
+    assert kinds[:2] == ["plan", "music"] and detail["scenes"]       # planned after, to the real song
+    assert not list((settings.projects_dir / str(pid) / "tmp").glob("music_*"))
+
+
+@needs_ffmpeg
+def test_auto_music_resumes_the_router_job_instead_of_paying_twice(app, client, fake_client):
+    pid = _auto_song_project(client)
+    client.post(f"/api/projects/{pid}/music-generate")
+    svc = app.state.services
+    job = svc.repo.active_job(pid)
+    # a restart while the router was still making it: the job keeps the router's id
+    svc.repo.update_job(job["id"], payload_json=json.dumps({"provider_job_id": "mj-9", "music_model": "lyria-3.5",
+                                                            "submitting": True}))
+    _run_jobs(app)
+    assert ("music_wait", "mj-9") in fake_client.calls and not [c for c in fake_client.calls if c[0] == "music"]
+    assert client.get(f"/api/projects/{pid}").json()["options"]["music_file"] == "music.mp3"
+
+
+@needs_ffmpeg
+def test_a_lost_submit_is_reported_not_sent_again(app, client, fake_client):
+    pid = _auto_song_project(client)
+    client.post(f"/api/projects/{pid}/music-generate")
+    svc = app.state.services
+    job = svc.repo.active_job(pid)
+    svc.repo.update_job(job["id"], payload_json=json.dumps({"submitting": True, "music_model": "lyria-3.5"}))
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "failed" and "mungkin tetap dibuat" in detail["jobs"][0]["message"]
+    assert not [c for c in fake_client.calls if c[0] in ("music", "music_wait")]
+
+
+@needs_ffmpeg
+def test_a_canceled_wait_picks_up_the_same_router_job(app, client, fake_client):
+    pid = _auto_song_project(client)
+    client.post(f"/api/projects/{pid}/music-generate")
+    svc = app.state.services
+    job = svc.repo.active_job(pid)
+    svc.repo.update_job(job["id"], status="canceled",
+                        payload_json=json.dumps({"provider_job_id": "mj-5", "music_model": "lyria-3.5"}))
+    client.post(f"/api/projects/{pid}/music-generate")
+    _run_jobs(app)
+    assert ("music_wait", "mj-5") in fake_client.calls and not [c for c in fake_client.calls if c[0] == "music"]
+
+
+@needs_ffmpeg
+def test_a_bad_song_leaves_the_project_as_it_was(app, client, fake_client, settings):
+    pid = _auto_song_project(client)
+    fake_client.song_bytes = b"<html>quota exceeded</html>"
+    client.post(f"/api/projects/{pid}/music-generate")
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "failed" and "tidak bisa dipakai" in detail["jobs"][0]["message"]
+    assert detail["options"]["music_file"] in ("", None) and detail["options"]["lyrics"]  # lyrics kept for manual
+    root = settings.projects_dir / str(pid)
+    assert not list(root.glob("music.*")) and not list((root / "tmp").glob("music_*"))
+    fake_client.song_bytes = b"x" * (30 * 1024 * 1024 + 1)
+    client.post(f"/api/projects/{pid}/music-generate")
+    _run_jobs(app)
+    assert "terlalu besar" in client.get(f"/api/projects/{pid}").json()["jobs"][0]["message"]
+
+
+def test_auto_music_needs_a_model_the_router_still_has(app, client, fake_client):
+    pid = _auto_song_project(client, music_model="")
+    res = client.post(f"/api/projects/{pid}/music-generate")
+    assert res.status_code == 400 and "model musik" in res.json()["error"]
+    pid = _auto_song_project(client, music_model="lyria-gone")
+    res = client.post(f"/api/projects/{pid}/music-generate")
+    assert res.status_code == 400 and "tidak tersedia di router" in res.json()["error"]
+    assert client.get(f"/api/projects/{pid}").json()["active_job"] is None
+
+
+@needs_ffmpeg
+def test_rebuild_with_a_new_song_in_auto_mode_makes_the_song_too(app, client, fake_client, settings):
+    pid = _song_project(client, app, settings, 16)
+    profile_id = client.get(f"/api/projects/{pid}").json()["profile_id"]
+    client.patch(f"/api/profiles/{profile_id}", json={"music_model": "lyria-3.5"})
+    client.patch(f"/api/projects/{pid}", json={"options": {"music_mode": "generate"}})
+    res = client.post(f"/api/projects/{pid}/plan", json={"reset": True, "rewrite_song": True}).json()
+    assert res["music_started"] and res["active_job"]["kind"] == "music" and not res["options"]["plan_after_song"]
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["options"]["music_file"] == "music.mp3" and detail["scenes"]
+    assert [j["kind"] for j in detail["jobs"]][:2] == ["plan", "music"]
+
+
+# ── deleting a project ─────────────────────────────────────────────────
+@needs_ffmpeg
+def test_deleting_a_project_removes_everything(app, client, fake_client, settings):
+    pid = _song_project(client, app, settings, 16)
+    client.post(f"/api/projects/{pid}/backups", json={"label": "x"})
+    root = settings.projects_dir / str(pid)
+    assert root.exists() and list(root.glob("music.*"))
+    res = client.delete(f"/api/projects/{pid}")
+    assert res.status_code == 200 and res.json()["ok"]
+    assert not root.exists()
+    db = app.state.services.repo.db
+    for table in ("projects", "scenes", "jobs"):
+        key = "id" if table == "projects" else "project_id"
+        assert db.one(f"SELECT COUNT(*) AS n FROM {table} WHERE {key} = ?", (pid,))["n"] == 0
+    assert client.get(f"/api/projects/{pid}").status_code == 404
+    assert pid not in [p["id"] for p in client.get("/api/projects").json()]
+
+
+@needs_ffmpeg
+def test_a_project_can_be_deleted_while_its_job_runs(app, client, fake_client, settings):
+    from app import engine as app_engine
+    pid = _setup(client)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    svc = app.state.services
+    job = svc.repo.active_job(pid)
+    svc.repo.update_job(job["id"], status="running")
+    res = client.delete(f"/api/projects/{pid}")
+    assert res.status_code == 200 and res.json()["jobs_stopped"] == 1
+    # the job thread notices at its next step and stops instead of writing on
+    with pytest.raises(app_engine.JobCanceled):
+        svc.engine._progress(job, 0.5, "x")
+
+
+def test_a_project_of_someone_else_cannot_be_deleted(app, client, fake_client):
+    pid = _setup(client)["id"]
+    assert client.post("/api/users", json={"username": "budi", "password": "budi-pass-123"}).status_code == 200
+    other = type(client)(app)
+    login(other, "budi", "budi-pass-123")
+    assert other.delete(f"/api/projects/{pid}").status_code == 404
+    assert client.get(f"/api/projects/{pid}").status_code == 200
+
+
+@needs_ffmpeg
+def test_a_retake_is_told_what_the_last_take_got_wrong(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, '{"count":3}', '{"count":4}', '{"count":3}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    first, second, third = (c[1] for c in _videos(fake_client)[:3])
+    assert "A previous take of this shot went wrong" not in first
+    assert "A previous take of this shot went wrong (3 apples instead of 2)." in second
+    assert "1 too many" in second and "At the last frame exactly two apples lie in the row" in second
+    assert "(4 apples instead of 2). Earlier takes: 3 apples instead of 2." in third
+    assert _RIG_SHOTS[1].split(" START:")[0] in third  # the shot itself is still sent as written
+
+
+@needs_ffmpeg
+def test_resume_remakes_a_wrong_scene_the_next_one_starts_from(app, client, fake_client, monkeypatch):
+    # seen live (project 19): the render stopped on "balls 5, seharusnya 4", Resume skipped the finished
+    # scene and the next shot started from the wrong count
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    monkeypatch.setattr(app_engine, "MAX_TAKES", 3)  # the limit is not what this test is about
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, *(['{"count":3}'] * 3 + ['{"count":2}'] + ['{"count":3}'] * 4))
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    assert "jumlah masih salah" in client.get(f"/api/projects/{pid}").json()["jobs"][0]["message"]
+    estimate = client.post(f"/api/projects/{pid}/render", json={}).json()["estimate"]
+    assert estimate["redo_idx"] == [0] and estimate["pending_idx"] == [0, 1] and estimate["clips_to_generate"] == 2
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    remade = _videos(fake_client)[0][1]
+    assert "A previous take of this shot went wrong (3 apples instead of 2)." in remade
+    first = client.get(f"/api/projects/{pid}").json()["scenes"][0]
+    assert first["version"] == 2 and first["clip_status"] == "done"
+
+
+@needs_ffmpeg
+def test_a_redrawn_keyframe_is_told_what_the_last_drawing_got_wrong(app, client, fake_client, monkeypatch):
+    # seen live (project 19): the first frame was redrawn with the same prompt: 9, then 8 balls for 10
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    one, two = '{"count":1,"visible":{"basket":true}}', '{"count":2,"visible":{"basket":true}}'
+    wrong = '{"count":3,"visible":{"basket":true}}'
+    pid = _keyframe_project(app, client, fake_client, monkeypatch, one, one, wrong, '{"count":4,"visible":'
+                            '{"basket":false}}', two, two)
+    fake_client.calls = []
+    _rendered(client, app, pid)
+    edits = [c[2] for c in fake_client.calls if c[0] == "image" and c[1] == "edit"]
+    assert len(edits) == 3
+    assert "A previous drawing" not in edits[0]
+    assert "A previous drawing of this frame was wrong (3 apples instead of 2)." in edits[1]
+    assert "exactly two apples lying in the row (the last drawing had 3)" in edits[1]
+    assert "(4 apples instead of 2; no basket in view)" in edits[2] and "the basket fully in view" in edits[2]
+
+
+@needs_ffmpeg
+def test_regenerate_only_makes_that_scene_and_stops(app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    pid = _planned_chain(app, client, fake_client, monkeypatch, False, True, True, False)
+    _rendered(client, app, pid)
+    final = settings.projects_dir / str(pid) / "final.mp4"
+    before = final.stat().st_mtime_ns
+    repo = app.state.services.repo
+    fourth = next(s for s in repo.scenes(pid) if s["idx"] == 3)
+    repo.bump_scene(pid, 3)  # an unfinished scene that is not built on scene 2
+    fake_client.calls = []
+    res = client.post(f"/api/projects/{pid}/scenes/1/regenerate", json={"only": True})
+    assert res.status_code == 200 and res.json()["payload"]["only"] is True
+    _run_jobs(app)
+    prompts = [v[1] for v in _videos(fake_client)]
+    assert len(prompts) == 1 and "shot 1" in prompts[0]           # scene 2 alone
+    scenes = {s["idx"]: s for s in client.get(f"/api/projects/{pid}").json()["scenes"]}
+    assert scenes[1]["clip_status"] == "done" and scenes[1]["version"] == 2
+    assert scenes[2]["clip_status"] == "pending" and scenes[2]["version"] == 2  # built on it: waits for a render
+    assert scenes[3]["clip_status"] == "pending"                                # untouched
+    assert final.stat().st_mtime_ns == before and not [c for c in fake_client.calls if c[0] == "tts"]
+    assert client.get(f"/api/projects/{pid}").json()["jobs"][0]["status"] == "succeeded"
+    # a render afterwards makes the rest
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    assert len(_videos(fake_client)) == 2 and final.stat().st_mtime_ns != before
+
+
+@needs_ffmpeg
+def test_regenerate_without_only_still_goes_on_with_every_unfinished_scene(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    pid = _planned_chain(app, client, fake_client, monkeypatch, False, True, True, False)
+    _rendered(client, app, pid)
+    app.state.services.repo.bump_scene(pid, 3)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/scenes/1/regenerate", json={"only": False})
+    _run_jobs(app)
+    assert len(_videos(fake_client)) == 3  # scene 2, scene 3 built on it, and the unfinished scene 4
+
+
+@needs_ffmpeg
+def test_retakes_stop_as_soon_as_a_take_ends_right(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    # four wrong takes, the fifth ends right, then the next shot ends right at once
+    _answers(fake_client, monkeypatch, *['{"count":3}'] * 4, '{"count":2}', '{"count":3}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
+    assert len(_videos(fake_client)) == 6  # five takes of scene 1, one of scene 2
+    first = detail["scenes"][0]
+    assert first["clip_file"].endswith("_retake4.mp4") and first["clip_attempts"] == 5 and not first["clip_error"]
+
+
+@needs_ffmpeg
+def test_a_song_timed_counting_shot_uses_the_compact_prompt_and_the_next_one_starts_from_the_hug(
+        app, client, fake_client, monkeypatch, settings):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    step = ("Table; the camera stays still. START: Rani stands behind the table; Dita stands behind its left half; exactly {a} large red apples in a "
+            "row on the table; exactly {b} large red apples in a low open basket on a stool. ACTION: Rani takes one "
+            "apple from the basket, places it directly to the left of the {n}. END: exactly {c} large red apples in "
+            "a row on the table; exactly {d} large red apples in a low open basket on a stool.")
+    board = _bible_board(False, True, True)
+    board["bible"]["character"] = "Rani: a teacher. Dita: a girl."
+    still = ("Rani stands behind the table; Dita stands behind its left half; exactly one large red apple in a row "
+             "on the table; exactly four large red apples in a low open basket on a stool.")
+    board["scenes"][0]["visual_prompt"] = (f"Table; the camera stays still. START: {still} ACTION: Rani and Dita "
+                                           f"smile. END: {still}")
+    board["scenes"][1]["visual_prompt"] = step.format(a=1, b=4, n="first", c=2, d=3)
+    board["scenes"][2]["visual_prompt"] = step.format(a=2, b=3, n="second", c=3, d=2)
+    for s in board["scenes"]:
+        s["duration"] = 4
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    monkeypatch.setattr(app_engine.Engine, "_retake_broken", lambda *a, **k: None)  # the prompts are the point
+    login(client)
+    profile = client.post("/api/profiles", json={
+        "name": "router", "base_url": "https://ai.example.com", "api_key": "sk-test", "chat_model": "kimi",
+        "video_model": "seedance-2.5", "tts_model": "edge-tts", "clip_seconds": 5}).json()
+    pid = client.post("/api/projects", json={
+        "prompt": "Berhitung apel", "preset": "tiktok", "target_seconds": 12, "profile_id": profile["id"],
+        "options": {"continuity": True, "music_style": "song", "music_mode": "external", "music_prompt": "song",
+                    "lyrics": "[0:01] Satu apel\n[0:06] Dua apel\n[0:10] Tiga apel\n[0:12] "}}).json()["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    prompts = [v[1] for v in _videos(fake_client)]
+    assert len(prompts) == 3, prompts
+    assert "Timeline of this clip" in prompts[0] or "Shot:" in prompts[0]  # the first shot is no counting step
+    assert prompts[1].startswith("3D. One continuous") and '"Dua" at second' in prompts[1]
+    assert "kneels beside Dita and puts an arm around Dita's shoulders" in prompts[1] and "Shot:" not in prompts[1]
+    assert "Rani kneels behind the table beside Dita" in prompts[2] and "lets go, stands up" in prompts[2]
+    clips = settings.projects_dir / str(pid) / "clips"
+    sent = json.loads((clips / "scene_1_v1.mp4.json").read_text())
+    assert sent["compact"] and sent["prompt"] == prompts[1]
+
+
+@needs_ffmpeg
+def test_a_failing_vision_model_falls_back_to_the_next_one(app, client, fake_client, monkeypatch):
+    # seen live (project 19): one vision model failed 115 checks with 404/500/403 while another answered
+    _basket_board(fake_client, monkeypatch)
+    seen = []
+    plain = fake_client.chat
+
+    def chat(self, model, messages, temperature=0.7, max_tokens=4096):
+        if isinstance(messages[-1]["content"], list):
+            seen.append(model)
+            if model == "eye-broken":
+                raise ProviderError("not found", status=404)
+            return '{"count":2,"visible":{"basket":true}}'
+        return plain(self, model, messages, temperature, max_tokens)
+
+    monkeypatch.setattr(fake_client, "chat", chat)
+    project = _setup(client, continuity=True)
+    res = client.patch(f"/api/profiles/{project['profile_id']}",
+                       json={"vision_model": "eye-broken", "vision_fallbacks": " eye-good , eye-broken,eye-good "})
+    assert res.json()["vision_fallbacks"] == "eye-good,eye-broken"
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    scene = _rendered(client, app, project["id"])["scenes"][0]
+    assert seen[:2] == ["eye-broken", "eye-good"]       # the vision model first, then its fallback
+    assert "eye-broken" not in seen[2:]                   # the model that answered goes first after that
+    assert scene["clip_status"] == "done" and not scene["clip_error"]
+    too_many = client.patch(f"/api/profiles/{project['profile_id']}", json={"vision_fallbacks": "a,b,c,d,e"})
+    assert too_many.status_code == 422
+
+
+@needs_ffmpeg
+def test_a_provider_failure_on_a_retake_is_asked_again_not_the_end_of_retakes(app, client, fake_client, monkeypatch):
+    # seen live (project 19): one muse 504 on the first retake ended every retake, "after 1 take"
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, True)
+    board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
+    board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, '{"count":3}', '{"count":2}', '{"count":3}')
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    real = fake_client.generate_video
+    state = {"n": 0}
+
+    def flaky(self, *a, **k):
+        state["n"] += 1
+        if state["n"] == 2:  # the first retake request fails once
+            raise ProviderError("muse timeout", status=504, retryable=True)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(fake_client, "generate_video", flaky)
+    fake_client.calls = []
+    client.post(f"/api/projects/{pid}/render", json={"confirm": True})
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
+    assert detail["scenes"][0]["clip_file"].endswith("_retake.mp4") and not detail["scenes"][0]["clip_error"]

@@ -124,7 +124,7 @@ Semua path relatif ke `/api`. 🔒 = butuh token. 👑 = khusus admin.
 | POST | `/profiles` 🔒 | Buat profil (lihat body di bawah) |
 | PATCH | `/profiles/{id}` 🔒 | Ubah sebagian field; `api_key` kosong/tidak dikirim = tidak diganti |
 | DELETE | `/profiles/{id}` 🔒 | Hapus profil |
-| GET | `/profiles/{id}/models` 🔒 | Model dari endpoint, dikelompokkan: `by_field.chat/video/tts` |
+| GET | `/profiles/{id}/models` 🔒 | Model dari endpoint, dikelompokkan: `by_field.chat/video/tts/image/music`. `video` dan `music` juga memuat model yang `capabilities`-nya menyebut `video`/`music` |
 | POST | `/profiles/models` 🔒 | Probe model sebelum profil disimpan: `{"base_url","api_key"}` atau `{"base_url","profile_id"}` |
 
 ```json
@@ -132,7 +132,8 @@ POST /profiles
 {
   "name": "router", "base_url": "https://ai.sandroid.works", "api_key": "sk-…",
   "chat_model": "cbi/kimi-k3", "video_model": "cbi/seedance-2.5",
-  "tts_model": "ali/qwen3-tts-flash", "tts_voice": "Cherry", "clip_seconds": 10
+  "tts_model": "ali/qwen3-tts-flash", "tts_voice": "Cherry", "clip_seconds": 10,
+  "music_model": ""
 }
 ```
 
@@ -166,7 +167,7 @@ POST /projects
 | `burn_subtitles` | `true` | Tempel subtitle ke video (SRT selalu dibuat) |
 | `keep_clip_audio` | `false` | Campur audio bawaan clip (jika model menghasilkan suara) |
 | `voice` | `""` | Override voice TTS profil |
-| `music_mode` | `"external"` | `none` \| `external` (musik dibuat di luar lalu di-upload) |
+| `music_mode` | `"external"` | `none` \| `external` (musik dibuat di luar lalu di-upload) \| `generate` (dibuat `music_model` profil lewat router; upload manual tetap bisa) |
 | `music_style` | `"instrumental"` | `instrumental` (backsound di bawah narasi) \| `song` (lirik menggantikan narasi) |
 | `music_volume` | `0.25` | Volume backsound 0–1 (otomatis turun saat narasi) |
 | `bible_character` / `bible_world` / `bible_style` | dibuat AI | Deskripsi tetap yang ditempel ke prompt **setiap** clip agar karakter & lokasi konsisten |
@@ -175,11 +176,11 @@ POST /projects
 
 | Method | Path | Keterangan |
 |---|---|---|
-| POST | `/projects/{id}/plan` 🔒 | Job: AI menyusun storyboard + bible dari `prompt` |
+| POST | `/projects/{id}/plan` 🔒 | Job: AI menyusun storyboard + bible dari `prompt`. `{"reset": true}` = rebuild (hapus scene & hasil; ide, lirik, lagu tetap), `"backup": true` = backup dulu. Mode lagu: `"rewrite_song": true` (dengan `reset`) menulis lirik + prompt lagu baru untuk `target_seconds` dan melepas lagu lama, **tanpa** job; upload lagu baru (`POST /projects/{id}/music`) lalu otomatis memulai job plan (respons upload: `"plan_started": true`). Detail project memuat `song_seconds` dan `song_off_target` (lagu jauh dari target) |
 | PUT | `/projects/{id}/scenes` 🔒 | Ganti storyboard manual (lihat body). Scene yang visual/durasi/`continues`-nya berubah perlu clip baru |
 | POST | `/projects/{id}/render` 🔒 | `{}` → estimasi; `{"confirm": true}` → job render (lanjut dari clip yang belum jadi) |
 | POST | `/projects/{id}/edit` 🔒 | Job: ubah storyboard via instruksi lalu render bagian yang berubah. `{"instruction": "ganti scene 2 jadi malam hari"}` |
-| POST | `/projects/{id}/scenes/{idx}/regenerate` 🔒 | Job: buat ulang clip satu scene (`idx` mulai 0) |
+| POST | `/projects/{id}/scenes/{idx}/regenerate` 🔒 | Job: buat ulang clip satu scene (`idx` mulai 0) dengan catatan letak kesalahan take sebelumnya. Default: lanjut ke semua scene yang belum selesai lalu gabung video final. `{"only": true}` = scene itu saja lalu berhenti (scene yang mulai dari frame terakhirnya ditandai perlu dibuat ulang, video final tidak digabung) |
 | POST | `/projects/{id}/compose` 🔒 | Job: gabung ulang `final.mp4` tanpa membuat clip baru (setelah ganti musik/volume/subtitle/transisi). `{"partial": true}` = `preview.mp4` |
 | POST | `/projects/{id}/preview` 🔒 | Job "render sementara": `preview.mp4` dari clip yang sudah jadi. **Boleh saat render berjalan** (jalur terpisah); status di `preview_job` |
 
@@ -213,6 +214,7 @@ Field scene di `GET /projects/{id}` → `scenes[]`:
 | POST | `/projects/{id}/music-prompt` 🔒 | Tulis ulang prompt musik (sinkron, ±30 dtk). `{"hint": "lebih ceria"}` |
 | POST | `/projects/{id}/song` 🔒 | Tulis lirik bertimestamp + prompt lagu (mode lagu, sinkron) |
 | POST | `/projects/{id}/music` 🔒 | Upload musik, `multipart/form-data` field `file` (mp3/wav/m4a/aac/ogg/flac, ≤ 30 MB) |
+| POST | `/projects/{id}/music-generate` 🔒 | Job `music`: `music_model` profil membuat lagu lewat `POST /v1/music/generations` router (model dicek dulu di katalog router; 400 kalau kosong/tidak ada). Mode lagu: lirik & prompt ditulis model chat kalau belum ada, lalu storyboard otomatis disusun mengikuti durasi lagu asli. Submit tidak pernah diulang otomatis; job yang dibatalkan/terputus melanjutkan job router yang sama |
 | DELETE | `/projects/{id}/music` 🔒 | Hapus musik |
 
 Setelah upload/ganti musik, panggil `POST /projects/{id}/compose` agar masuk ke video.

@@ -108,7 +108,8 @@ def test_models_grouped_by_field_and_draft_probe(client, fake_client):
     login(client)
     profile = _profile(client)
     by_field = client.get(f"/api/profiles/{profile['id']}/models").json()["by_field"]
-    assert by_field == {"chat": ["kimi"], "video": ["seedance-2.5"], "tts": ["edge-tts"]}
+    assert by_field == {"chat": ["kimi"], "video": ["seedance-2.5"], "tts": ["edge-tts"], "image": [],
+                        "music": ["lyria-3.5"]}
     draft = client.post("/api/profiles/models", json={"base_url": "https://ai.example.com", "api_key": "sk-new"})
     assert draft.status_code == 200 and draft.json()["by_field"]["video"] == ["seedance-2.5"]
     reuse = client.post("/api/profiles/models", json={"base_url": "https://ai.example.com", "profile_id": profile["id"]})
@@ -144,3 +145,12 @@ def test_storyboard_reports_prompt_budget_and_refuses_a_prompt_too_long_for_the_
         {"visual_prompt": "She waves", "duration": 5},
         {"visual_prompt": "x " * 600, "duration": 5, "continues": True}]})
     assert too_long.status_code == 400 and "Scene 2" in too_long.json()["error"]
+
+
+def test_every_take_of_a_clip_can_be_played(app, client):
+    # seen live (project 19): the third take, saved as "_retake2", came back 404 and showed a black player
+    from app.api.projects import _FILE_RE
+    for name in ("clips/scene_2_v2.mp4", "clips/scene_2_v2_retake.mp4", "clips/scene_2_v2_retake2.mp4"):
+        assert _FILE_RE.match(name), name
+    for name in ("clips/../app.db", "clips/scene_2_v2_retake2.mp4.bak", "keyframes/scene_0_v1_start.png", "../x"):
+        assert not _FILE_RE.match(name), name

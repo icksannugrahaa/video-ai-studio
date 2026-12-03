@@ -5,7 +5,17 @@ import { Button, CopyButton, Empty, timeAgo, useDialog, useToast } from '../comp
 import { useT, useI18n } from '../i18n.jsx';
 
 const EMPTY = { name: '', base_url: 'https://ai.sandroid.works', api_key: '', chat_model: '', video_model: '',
-  tts_model: '', tts_voice: '', clip_seconds: 5 };
+  tts_model: '', image_model: '', vision_model: '', music_model: '', tts_voice: '', clip_seconds: 5 };
+
+// Clip lengths the video model accepts (mirrors planner.CLIP_RANGES): the render
+// keeps every clip inside them whatever is typed here.
+const CLIP_RANGES = [['seedance-2.5', 4, 30], ['seedance-2.0', 4, 15]];
+
+export function clipRange(model) {
+  const name = (model || '').toLowerCase();
+  const hit = CLIP_RANGES.find(([key]) => name.includes(key));
+  return hit ? { min: hit[1], max: hit[2] } : null;
+}
 
 function groupByProvider(models, noPrefix) {
   const groups = new Map();
@@ -59,6 +69,7 @@ function ProfileForm({ initial, onSaved, onCancel }) {
   const [modelError, setModelError] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }));
+  const range = clipRange(form.video_model);
   const canProbe = form.base_url && (form.api_key || initial?.id);
 
   async function save(e) {
@@ -120,7 +131,7 @@ function ProfileForm({ initial, onSaved, onCancel }) {
             <Button type="button" icon="refresh" loading={loadingModels} disabled={!canProbe} onClick={loadModels}>
               {models ? t('settings.reloadModels') : t('settings.loadModels')}
             </Button>
-            {models && <span className="faint small">Chat {models.chat.length} · Video {models.video.length} · TTS {models.tts.length}</span>}
+            {models && <span className="faint small">Chat {models.chat.length} · Video {models.video.length} · TTS {models.tts.length} · Image {(models.image || []).length} · {t('common.music')} {(models.music || []).length}</span>}
           </div>
           {modelError && <div className="alert bad"><Icon name="alert" /><div>{modelError}</div></div>}
         </div></div>
@@ -134,6 +145,13 @@ function ProfileForm({ initial, onSaved, onCancel }) {
               options={models?.video} loading={loadingModels} onChange={set('video_model')} />
             <ModelSelect icon="mic" label={t('common.tts')} hint={t('settings.modelTtsHint')} value={form.tts_model}
               options={models?.tts} loading={loadingModels} onChange={set('tts_model')} />
+            <ModelSelect icon="layers" label={t('common.image')} hint={t('settings.modelImageHint')} value={form.image_model}
+              options={models?.image} loading={loadingModels} onChange={set('image_model')} />
+            <ModelSelect icon="eye" label={t('common.vision')} hint={t('settings.modelVisionHint')} value={form.vision_model}
+              options={models?.chat} loading={loadingModels} onChange={set('vision_model')} />
+            <ModelSelect icon="music" label={t('common.music')}
+              hint={models && !(models.music || []).length ? t('settings.modelMusicNone') : t('settings.modelMusicHint')}
+              value={form.music_model} options={models?.music} loading={loadingModels} onChange={set('music_model')} />
           </div>
         </div></div>
 
@@ -144,7 +162,10 @@ function ProfileForm({ initial, onSaved, onCancel }) {
               <input value={form.tts_voice} placeholder={t('settings.ttsVoicePlaceholder')} onChange={(e) => set('tts_voice')(e.target.value)} />
             </label>
             <label className="field"><span>{t('settings.clipSeconds')} <span className="hint">{t('settings.clipSecondsHint')}</span></span>
-              <input type="number" min={2} max={30} value={form.clip_seconds} onChange={(e) => set('clip_seconds')(e.target.value)} />
+              <input type="number" min={range ? range.min : 2} max={range ? range.max : 30} value={form.clip_seconds}
+                onChange={(e) => set('clip_seconds')(e.target.value)} />
+              {range && <span className="hint">{t('settings.clipRange', { min: range.min, max: range.max })}
+                {Number(form.clip_seconds) >= 8 ? ` ${t('settings.clipSteps')}` : ''}</span>}
             </label>
           </div>
         </div></div>
@@ -222,6 +243,9 @@ export default function Settings() {
                   <span>Chat <b>{p.chat_model || '—'}</b></span>
                   <span>Video <b>{p.video_model || '—'}</b></span>
                   <span>TTS <b>{p.tts_model || '—'}</b></span>
+                  {p.image_model && <span>Image <b>{p.image_model}</b></span>}
+                  {p.vision_model && <span>Vision <b>{p.vision_model}</b></span>}
+                  {p.music_model && <span>{t('common.music')} <b>{p.music_model}</b></span>}
                 </div>
               </div>
               <div className="row">

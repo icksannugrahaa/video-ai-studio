@@ -11,11 +11,12 @@ export default function Admin({ me }) {
   const dialog = useDialog();
   const [users, setUsers] = React.useState([]);
   const [registrationOpen, setRegistrationOpen] = React.useState(false);
+  const [video, setVideo] = React.useState(null);
   const [form, setForm] = React.useState({ username: '', password: '', role: 'user' });
   const [adding, setAdding] = React.useState(false);
 
   const load = React.useCallback(() => Promise.all([api.get('/users'), api.get('/settings')])
-    .then(([u, s]) => { setUsers(u); setRegistrationOpen(s.registration_open); })
+    .then(([u, s]) => { setUsers(u); setRegistrationOpen(s.registration_open); setVideo(s); })
     .catch((e) => toast(e.message, 'bad')), [toast]);
   React.useEffect(() => { load(); }, [load]);
 
@@ -38,6 +39,20 @@ export default function Admin({ me }) {
           hint={t('admin.allowRegistrationHint')}
           onChange={(v) => act(() => api.put('/settings', { registration_open: v }), v ? t('admin.registrationOpen') : t('admin.registrationClosed'))} />
       </div>
+
+      {video && (
+        <div className="card">
+          <div className="opt-label">{t('admin.videoWorkers')}</div>
+          <div className="chips">
+            {Array.from({ length: video.video_workers_max }, (_, i) => i + 1).map((n) => (
+              <button type="button" key={n} className={`chip${video.video_workers === n ? ' active' : ''}`}
+                onClick={() => act(() => api.put('/settings', { video_workers: n }), t('admin.videoWorkersSaved', { n }))}>{n}</button>
+            ))}
+          </div>
+          <p className="faint small" style={{ margin: '8px 0 0' }}>{t('admin.videoWorkersHint')}</p>
+          <p className="faint small" style={{ margin: '4px 0 0' }}>{t('admin.videoNow', { busy: video.video_busy, waiting: video.video_waiting })}</p>
+        </div>
+      )}
 
       {adding && (
         <form className="card stack" style={{ borderColor: 'var(--accent)' }} onSubmit={(e) => {

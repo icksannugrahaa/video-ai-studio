@@ -31,7 +31,7 @@ def ffmpeg_bin() -> str:
 def _run(args: list, cwd: Path | None = None, timeout: int = _TIMEOUT) -> None:
     cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", *map(str, args)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=str(cwd) if cwd else None)
+        proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(cwd) if cwd else None)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0:
@@ -44,9 +44,9 @@ def probe(path: Path) -> dict:
     if not ffprobe:
         raise MediaError("ffprobe tidak ditemukan")
     proc = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,r_frame_rate",
+        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,r_frame_rate,nb_frames,duration",
          "-of", "json", str(path)],
-        capture_output=True, timeout=60,
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
     )
     if proc.returncode != 0:
         raise MediaError(f"ffprobe gagal untuk {Path(path).name}")
@@ -66,6 +66,26 @@ def video_fps(path: Path) -> float:
                 return float(num) / float(den or 1)
             except (ValueError, ZeroDivisionError):
                 return 0.0
+    return 0.0
+
+
+def frame_rate(path: Path) -> float:
+    """Frames per second the file really holds (frames / duration), snapped to a
+    standard rate; 0 when unknown. Models deliver 24 frames a second stamped on a
+    60 fps clock (50 and 33 ms apart in turn), so ``r_frame_rate`` says 60."""
+    info = probe(path)
+    for stream in info.get("streams") or []:
+        if stream.get("codec_type") != "video":
+            continue
+        try:
+            frames = int(stream.get("nb_frames") or 0)
+            seconds = float(stream.get("duration") or (info.get("format") or {}).get("duration") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        if frames < 2 or seconds <= 0:
+            return 0.0
+        rate = frames / seconds
+        return next((r for r in (24.0, 25.0, 30.0, 50.0, 60.0) if abs(rate - r) <= r * 0.03), rate)
     return 0.0
 
 
@@ -93,7 +113,7 @@ def audible_end(path: Path) -> float:
     silence that must not become a frozen end of the video."""
     length = duration(path)
     proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", str(path), "-af", "silencedetect=n=-40dB:d=0.5",
-                           "-f", "null", "-"], capture_output=True, timeout=_TIMEOUT)
+                           "-f", "null", "-"], capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT)
     starts = re.findall(r"silence_start: ([\d.]+)", proc.stderr.decode("utf-8", "replace"))
     ends = re.findall(r"silence_end: ([\d.]+)", proc.stderr.decode("utf-8", "replace"))
     if starts and (len(ends) < len(starts) or float(ends[-1]) >= length - 0.1):
@@ -101,8 +121,62 @@ def audible_end(path: Path) -> float:
     return round(length, 3)
 
 
+# what ffprobe calls an audio container → the extension the app stores it under
+_AUDIO_FORMATS = {"mp3": ".mp3", "wav": ".wav", "ogg": ".ogg", "flac": ".flac", "aac": ".aac",
+                  "mov,mp4,m4a,3gp,3g2,mj2": ".m4a"}
+MIN_SONG_SECONDS = 3.0
+
+
+def audio_ext(path: Path) -> str:
+    """Extension for a generated song, after checking it really is one: a known
+    audio container with an audio stream and at least a few seconds of sound."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise MediaError("ffprobe tidak ditemukan")
+    proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=format_name,duration:stream=codec_type",
+                           "-of", "json", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    if proc.returncode != 0:
+        raise MediaError("file lagu tidak bisa dibaca")
+    info = json.loads(proc.stdout or b"{}")
+    fmt = (info.get("format") or {}).get("format_name") or ""
+    if fmt not in _AUDIO_FORMATS:
+        raise MediaError(f"format lagu tidak didukung ({fmt or 'tidak dikenal'})")
+    if not any(s.get("codec_type") == "audio" for s in info.get("streams") or []):
+        raise MediaError("file lagu tidak berisi audio")
+    try:
+        seconds = float((info.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        seconds = 0.0
+    if seconds < MIN_SONG_SECONDS:
+        raise MediaError("lagu terlalu pendek atau kosong")
+    return _AUDIO_FORMATS[fmt]
+
+
 def has_audio(path: Path) -> bool:
     return any(s.get("codec_type") == "audio" for s in probe(path).get("streams") or [])
+
+
+def fit_image(src: Path, dst: Path, width: int, height: int) -> Path:
+    """Scale and centre-crop an image to exactly ``width``×``height`` PNG: a
+    keyframe must have the clip's size (a first frame fixes the clip's ratio)."""
+    _run(["-i", src, "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1",
+          "-frames:v", "1", dst])
+    if not Path(dst).exists():
+        raise MediaError("gagal menyesuaikan ukuran gambar")
+    return Path(dst)
+
+
+def image_size(path: Path) -> tuple[int, int]:
+    """(width, height) of an image or a video's first stream."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise MediaError("ffprobe tidak ditemukan")
+    proc = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                           "-of", "json", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    streams = json.loads(proc.stdout or b"{}").get("streams") or [] if proc.returncode == 0 else []
+    if not streams or not streams[0].get("width"):
+        raise MediaError("ukuran gambar tidak terbaca")
+    return int(streams[0]["width"]), int(streams[0]["height"])
 
 
 def last_frame_png(video: Path, out_png: Path) -> Path:
@@ -115,6 +189,22 @@ def last_frame_png(video: Path, out_png: Path) -> Path:
     return Path(out_png)
 
 
+def frame_at(video: Path, seconds: float, out_image: Path) -> Path:
+    """The frame shown ``seconds`` into the clip (decoded, not the nearest keyframe)."""
+    _run(["-i", video, "-ss", f"{max(0.0, seconds):.3f}", "-frames:v", "1", "-q:v", "2", out_image])
+    if not Path(out_image).exists():
+        raise MediaError("gagal mengambil frame")
+    return Path(out_image)
+
+
+def first_frame_png(video: Path, out_png: Path) -> Path:
+    """The clip's first frame (what it started from)."""
+    _run(["-i", video, "-frames:v", "1", out_png])
+    if not Path(out_png).exists():
+        raise MediaError("gagal mengambil frame pertama")
+    return Path(out_png)
+
+
 _SEAM_SIZE = (64, 36)  # tiny grey frames: enough to tell poses apart, cheap to compare in Python
 
 
@@ -124,7 +214,7 @@ def _grey_frames(path: Path, first_only: bool = False) -> list[bytes]:
             *(["-frames:v", "1"] if first_only else []),
             "-vf", f"scale={w}:{h},format=gray", "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     if proc.returncode != 0:
@@ -158,19 +248,63 @@ def seam_frames(prev: Path, nxt: Path, *, window: float = 0.6, fps: float = 24.0
     return k + 1
 
 
-SEAM_BREAK = 15.0  # worst block's mean grey difference (0-255); good seeded seams measure 10-11, broken ones 20+
+SEAM_BREAK = 15.0  # worst block's mean grey difference (0-255); matching seeded seams measure 6-13, broken ones 20+
+
+
+_GAP_SIZE = (32, 18)
+
+
+def _grey_frame(path: Path, *, last: bool) -> bytes | None:
+    """One area-averaged grey frame. Area averaging matters: the default scaler
+    aliases fine detail (leaves, tiles) at this size, and two renders of the same
+    picture then measured as far apart as a missing apple (seen live: 15-20 on
+    seams that matched)."""
+    w, h = _GAP_SIZE
+    args = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", *(["-sseof", "-0.5"] if last else []),
+            "-i", str(path), "-vf", f"scale={w}:{h}:flags=area,format=gray",
+            *([] if last else ["-frames:v", "1"]), "-f", "rawvideo", "-"]
+    try:
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError("ffmpeg timeout") from exc
+    if proc.returncode != 0:
+        raise MediaError("gagal membaca frame clip")
+    size = w * h
+    if len(proc.stdout) < size:
+        return None
+    return proc.stdout[-size:] if last else proc.stdout[:size]
+
+
+# Measured on 17 real muse clips (project 19 lab, 2026-11-29): framing kept 1.2-29.4, zoomed in 91.8-139.1.
+FRAMING_BREAK = 60.0
+
+
+def framing_drift(path: Path) -> float:
+    """How far a clip's last frame left its first frame's framing: the mean grey
+    difference of the left and right borders (tiny frames), which people rarely
+    cross but any zoom or reframing changes completely."""
+    first, last = _grey_frame(path, last=False), _grey_frame(path, last=True)
+    if not first or not last or len(first) != len(last):
+        return 0.0
+    w, h = _GAP_SIZE
+    band = max(1, w // 8)  # an eighth of the width on each side
+    total = 0.0
+    for cols in (range(0, band), range(w - band, w)):
+        diffs = [abs(first[y * w + x] - last[y * w + x]) for y in range(h) for x in cols]
+        total += sum(diffs) / len(diffs)
+    return total
 
 
 def seam_gap(prev: Path, nxt: Path) -> float:
     """How far a seeded clip's first frame is from the end of the previous clip.
     Compared per block: a small object changing barely moves the whole-frame mean."""
-    frames, first = _grey_frames(prev), _grey_frames(nxt, first_only=True)
-    if not frames or not first:
+    end, first = _grey_frame(prev, last=True), _grey_frame(nxt, last=False)
+    if not end or not first:
         return 0.0
-    w, h = _SEAM_SIZE
+    w, h = _GAP_SIZE
     cols, rows = 8, 4
     totals = [0] * (cols * rows)
-    for i, (x, y) in enumerate(zip(frames[-1], first[0])):
+    for i, (x, y) in enumerate(zip(end, first)):
         totals[(i % w) * cols // w + (i // w) * rows // h * cols] += abs(x - y)
     return max(totals) / (w * h / (cols * rows))
 
@@ -198,13 +332,41 @@ def active_seconds(path: Path, *, window: float = 0.25) -> float:
     return (end + 1) / rate
 
 
+STILL_STEP = 0.3  # mean grey change between two real frames (32x18, 0-255); held poses measure 0.1-0.2
+
+
+def still_tail(path: Path) -> float:
+    """Seconds the clip holds still at its end, frame by frame. Clips given a last
+    frame slow to a full stop to land on it (seen live: 8-10 frames, ~0.35 s),
+    and the next clip starts moving at once: a stop-and-jerk at every cut. The
+    held frames all show the pose the next clip starts from, so they can go."""
+    rate = frame_rate(path)
+    w, h = _GAP_SIZE
+    args = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(path),
+            "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    try:
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError("ffmpeg timeout") from exc
+    if proc.returncode != 0 or rate <= 0:
+        raise MediaError("gagal membaca frame clip")
+    size = w * h
+    frames = [proc.stdout[i:i + size] for i in range(0, len(proc.stdout) - size + 1, size)]
+    held = 0
+    for a, b in zip(reversed(frames[:-1]), reversed(frames[1:])):
+        if sum(abs(x - y) for x, y in zip(a, b)) / size >= STILL_STEP:
+            break
+        held += 1
+    return held / rate
+
+
 def seam_colour_mean(path: Path, *, last: bool = False) -> tuple[float, float, float]:
     """Mean red, green and blue of a clip's first or last frame."""
     w, h = _SEAM_SIZE
     args = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", *(["-sseof", "-0.5"] if last else []), "-i", str(path),
             *([] if last else ["-frames:v", "1"]), "-vf", f"scale={w}:{h},format=rgb24", "-f", "rawvideo", "-"]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=120)
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("ffmpeg timeout") from exc
     size = w * h * 3
@@ -219,6 +381,11 @@ def seam_colour_gain(prev: Path, nxt: Path) -> tuple[float, float, float]:
     previous clip's end: models re-render the seed slightly darker every time."""
     before, after = seam_colour_mean(prev, last=True), seam_colour_mean(nxt)
     return tuple(b / a if a else 1.0 for b, a in zip(before, after))
+
+
+# Part of each normalised clip's cache key: bump it when normalize_clip changes how
+# it draws a clip, or a re-merge keeps serving clips made the old way.
+NORMALIZE_VERSION = 3
 
 
 def normalize_clip(src: Path, dst: Path, *, width: int, height: int, fps: float, seconds: float,
@@ -243,6 +410,13 @@ def normalize_clip(src: Path, dst: Path, *, width: int, height: int, fps: float,
     src_seconds = duration(src)
     stretch = ""
     cut = ""
+    # Even frame spacing first: stretched with the model's uneven 50/33 ms stamps,
+    # the fps filter doubles one frame and drops the next for seconds at a time
+    # (seen live: a 3 % slowdown played at 12 fps). Evenly spaced, a slowdown just
+    # repeats a frame now and then.
+    slower = False
+    rate = frame_rate(src)
+    even = f"settb=1/{round(rate) * 1000},setpts=N/({rate:g}*TB)," if rate else ""  # a clock that holds 1/rate exactly
     if active:
         cut = f"trim=end={active:.3f},setpts=PTS-STARTPTS,"
         src_seconds = active
@@ -251,9 +425,11 @@ def normalize_clip(src: Path, dst: Path, *, width: int, height: int, fps: float,
         factor = src_seconds / kept if kept else 1.0
         if 1.0 < factor <= 1.15:  # ≤ 15 % slower is not noticeable; more would be
             stretch = f"trim=end_frame={keep_frames},setpts=(PTS-STARTPTS)*{factor:.5f},"
+            slower = factor > 1.005
     bounce = ""
     if retime and src_seconds and 0.9 <= retime / src_seconds <= 1.8:
         stretch = f"setpts=(PTS-STARTPTS)*{retime / src_seconds:.5f},"
+        slower = abs(retime / src_seconds - 1.0) > 0.005  # faster too: fps would drop a frame now and then
         src_seconds = retime
     elif retime and src_seconds and retime / src_seconds > 1.8:
         factor = min(1.8, max(1.0, retime / (2 * src_seconds)))
@@ -265,9 +441,12 @@ def normalize_clip(src: Path, dst: Path, *, width: int, height: int, fps: float,
     head = min(missing, max(0.0, lead))
     pad = missing - head + 0.1
     tpad = f"tpad=start_mode=clone:start_duration={head:.3f}:" if head > 0 else "tpad="
+    # Slowed down, the fps filter repeats a frame every few (seen live: every 8th at
+    # 12 % slower, a steady judder); framerate blends the in-between frame instead.
+    resample = f"framerate=fps={fps:g}," if slower else f"fps={fps:g},"
     tint = f"colorchannelmixer=rr={gain[0]:.4f}:gg={gain[1]:.4f}:bb={gain[2]:.4f}," if gain else ""
-    vf = (f"{tint}{cut}{stretch}scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
-          f"setsar=1,fps={fps:g},{bounce}{tpad}stop_mode=clone:stop_duration={pad:.3f}")
+    vf = (f"{even}{tint}{cut}{stretch}scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+          f"setsar=1,{resample}{bounce}{tpad}stop_mode=clone:stop_duration={pad:.3f}")
     args: list = ["-i", src]
     if keep_audio and has_audio(src):
         audio = ["-map", "0:a:0", "-af", f"aresample={AUDIO_RATE},apad"]
@@ -298,7 +477,7 @@ def has_filter(name: str) -> bool:
     distro builds on plain Linux servers and in PRoot may be older)."""
     if name not in _FILTER_CACHE:
         try:
-            proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-filters"], capture_output=True, timeout=30)
+            proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-filters"], capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
             names = {line.split()[1] for line in proc.stdout.decode("utf-8", "replace").splitlines()
                      if len(line.split()) >= 3 and not line.startswith(" ---")}
             _FILTER_CACHE[name] = name in names

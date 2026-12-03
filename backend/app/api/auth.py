@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.api.deps import admin_user, current_user, public_user, services
+from app.gates import VIDEO_WORKERS_KEY, VIDEO_WORKERS_MAX
 from app.security import verify_password
 
 router = APIRouter()
@@ -39,7 +40,8 @@ class UserPatch(BaseModel):
 
 
 class SettingsBody(BaseModel):
-    registration_open: bool
+    registration_open: bool | None = None
+    video_workers: int | None = Field(default=None, ge=1, le=VIDEO_WORKERS_MAX)  # clips generated at once
 
 
 def _check_username(name: str) -> str:
@@ -128,12 +130,22 @@ def update_user(user_id: int, body: UserPatch, admin: dict = Depends(admin_user)
     return public_user(svc.repo.user(user_id))
 
 
+def _settings_out(svc) -> dict:
+    gate = svc.engine.video_gate.state()
+    return {"registration_open": svc.db.get_setting("registration_open", "0") == "1",
+            "video_workers": gate["capacity"], "video_workers_max": VIDEO_WORKERS_MAX,
+            "video_busy": gate["busy"], "video_waiting": gate["waiting"]}
+
+
 @router.get("/settings")
 def get_settings(_admin: dict = Depends(admin_user), svc=Depends(services)):
-    return {"registration_open": svc.db.get_setting("registration_open", "0") == "1"}
+    return _settings_out(svc)
 
 
 @router.put("/settings")
 def put_settings(body: SettingsBody, _admin: dict = Depends(admin_user), svc=Depends(services)):
-    svc.db.set_setting("registration_open", "1" if body.registration_open else "0")
-    return {"registration_open": body.registration_open}
+    if body.registration_open is not None:
+        svc.db.set_setting("registration_open", "1" if body.registration_open else "0")
+    if body.video_workers is not None:
+        svc.db.set_setting(VIDEO_WORKERS_KEY, str(body.video_workers))
+    return _settings_out(svc)

@@ -6,7 +6,9 @@ from __future__ import annotations
 from app.db import Database, dumps, loads, now
 from app.security import hash_password, hash_token, new_api_token
 
-PROFILE_FIELDS = ("name", "base_url", "chat_model", "video_model", "tts_model", "tts_voice", "clip_seconds")
+PROFILE_FIELDS = ("name", "base_url", "chat_model", "video_model", "tts_model", "image_model", "vision_model",
+                  "music_model", "vision_fallbacks",
+                  "tts_voice", "clip_seconds")
 PROJECT_FIELDS = ("title", "prompt", "preset", "target_seconds", "language", "profile_id")
 DEFAULT_OPTIONS = {
     "continuity": True,          # last frame of clip N seeds clip N+1
@@ -14,7 +16,7 @@ DEFAULT_OPTIONS = {
     "keep_clip_audio": False,    # model-generated clip audio under the narration
     "music_volume": 0.25,
     "voice": "",                 # overrides the profile voice when set
-    "music_mode": "external",    # none | external (made outside, uploaded) | generate (provider, later)
+    "music_mode": "external",    # none | external (made outside, uploaded) | generate (router music model)
     "music_prompt": "",          # brief for an AI music generator (written by the planner)
     "music_file": "",
     "music_style": "instrumental",  # instrumental (backsound under narration) | song (lyrics replace narration)
@@ -24,7 +26,14 @@ DEFAULT_OPTIONS = {
     "bible_character": "",
     "bible_world": "",
     "bible_style": "",
+    "bible_locations": "",       # "Name: look" per line; pasted into every scene set in that place
+    "genre": "auto",             # story structure / direction template (pipeline/genres.py)
+    "episodes": 1,               # 1 = one video; >1 = a series of that many episodes; 0 = the planner decides
+    "episode": 1,                # this project's episode number in its series
+    "series_id": None,           # project id of the series' first episode
+    "series_outline": {},        # season written with episode 1: logline + episodes
     "transition": 0.5,           # crossfade seconds between scenes that change place (0 = hard cut)
+    "transition_set": False,     # the user picked the transition (else the genre's default is used)
     "parallel_clips": False,     # independent chains generate side by side (up to SAV_CLIP_CONCURRENCY)
 }
 
@@ -92,10 +101,12 @@ class Repo:
     def create_profile(self, user_id: int, data: dict, api_key_enc: str) -> int:
         return self.db.execute(
             "INSERT INTO profiles(user_id, name, base_url, api_key_enc, chat_model, video_model, tts_model, "
-            "tts_voice, clip_seconds, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "image_model, vision_model, music_model, vision_fallbacks, tts_voice, clip_seconds, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, data["name"], data["base_url"], api_key_enc, data.get("chat_model", ""),
-             data.get("video_model", ""), data.get("tts_model", ""), data.get("tts_voice", ""),
-             int(data.get("clip_seconds") or 5), now()),
+             data.get("video_model", ""), data.get("tts_model", ""), data.get("image_model", ""),
+             data.get("vision_model", ""), data.get("music_model", ""), data.get("vision_fallbacks", ""),
+             data.get("tts_voice", ""), int(data.get("clip_seconds") or 5), now()),
         )
 
     def profiles(self, user_id: int) -> list[dict]:
@@ -155,6 +166,14 @@ class Repo:
         self.db.execute(f"UPDATE projects SET {sets} WHERE id = ? AND user_id = ?",
                         (*fields.values(), project_id, user_id))
 
+    def cancel_project_jobs(self, project_id: int) -> int:
+        """Stop every queued or running job of a project (preview lane included)."""
+        return self.db.execute("UPDATE jobs SET status = 'canceled', message = 'Project dihapus' "
+                               "WHERE project_id = ? AND status IN ('queued','running')", (project_id,))
+
+    def project_exists(self, project_id: int) -> bool:
+        return self.db.one("SELECT 1 AS x FROM projects WHERE id = ?", (project_id,)) is not None
+
     def delete_project(self, user_id: int, project_id: int) -> bool:
         return self.db.execute("DELETE FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)) > 0
 
@@ -181,9 +200,10 @@ class Repo:
             for idx, scene in enumerate(new_scenes):
                 prev = old.get(idx)
                 continues = bool(scene.get("continues")) and idx > 0
+                location = str(scene.get("location") or "").strip()
                 same_visual = bool(prev) and prev["visual_prompt"] == scene["visual_prompt"] \
                     and abs(float(prev["duration"]) - float(scene["duration"])) < 0.01 \
-                    and bool(prev.get("continues")) == continues
+                    and bool(prev.get("continues")) == continues and (prev.get("location") or "") == location
                 same_narration = bool(prev) and prev["narration"] == scene["narration"]
                 if not same_visual:
                     changed_visual.append(idx)
@@ -191,29 +211,66 @@ class Repo:
                     changed_narration.append(idx)
                 if prev is None:
                     conn.execute(
-                        "INSERT INTO scenes(project_id, idx, visual_prompt, narration, duration, continues) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (project_id, idx, scene["visual_prompt"], scene["narration"], scene["duration"], int(continues)),
+                        "INSERT INTO scenes(project_id, idx, visual_prompt, narration, duration, continues, location) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (project_id, idx, scene["visual_prompt"], scene["narration"], scene["duration"], int(continues),
+                         location),
                     )
                     continue
                 conn.execute(
-                    "UPDATE scenes SET visual_prompt = ?, narration = ?, duration = ?, continues = ?, "
+                    "UPDATE scenes SET visual_prompt = ?, narration = ?, duration = ?, continues = ?, location = ?, "
                     "version = CASE WHEN ? THEN version ELSE version + 1 END, "
                     "clip_status = CASE WHEN ? THEN clip_status ELSE 'pending' END, "
                     "clip_error = CASE WHEN ? THEN clip_error ELSE NULL END, "
                     "narration_file = CASE WHEN ? THEN narration_file ELSE NULL END, "
-                    "narration_json = CASE WHEN ? THEN narration_json ELSE NULL END "
+                    "narration_json = CASE WHEN ? THEN narration_json ELSE NULL END, "
+                    "correction = CASE WHEN ? THEN correction ELSE NULL END "
                     "WHERE id = ?",
-                    (scene["visual_prompt"], scene["narration"], scene["duration"], int(continues), same_visual, same_visual,
-                     same_visual, same_narration, same_narration, prev["id"]),
+                    (scene["visual_prompt"], scene["narration"], scene["duration"], int(continues), location,
+                     same_visual, same_visual,
+                     same_visual, same_narration, same_narration, same_visual, prev["id"]),
                 )
         return {"changed_visual": changed_visual, "changed_narration": changed_narration}
 
-    def bump_scene(self, project_id: int, idx: int) -> bool:
-        """Force regeneration of one scene's clip."""
-        return self.db.execute(
-            "UPDATE scenes SET version = version + 1, clip_status = 'pending', clip_error = NULL "
-            "WHERE project_id = ? AND idx = ?", (project_id, idx)) > 0
+    # ── backups (raw rows, restored as they were) ─────────────────────────
+    SCENE_COLUMNS = ("idx", "visual_prompt", "narration", "duration", "version", "clip_status", "clip_file",
+                     "clip_error", "clip_version", "narration_file", "narration_json", "continues",
+                     "clip_gen_seconds", "clip_attempts", "correction", "location")
+
+    def raw_scenes(self, project_id: int) -> list[dict]:
+        rows = self.db.all("SELECT * FROM scenes WHERE project_id = ? ORDER BY idx", (project_id,))
+        return [{k: row.get(k) for k in self.SCENE_COLUMNS} for row in rows]
+
+    def raw_project(self, user_id: int, project_id: int) -> dict | None:
+        return self.db.one("SELECT * FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id))
+
+    def clear_scenes(self, project_id: int) -> None:
+        self.db.execute("DELETE FROM scenes WHERE project_id = ?", (project_id,))
+
+    def restore_project(self, user_id: int, project_id: int, project: dict, scenes: list[dict]) -> None:
+        """Put back a project row's content and its scenes exactly as backed up."""
+        cols = ("title", "prompt", "preset", "target_seconds", "language", "options_json", "status")
+        values = [project[c] for c in cols if c in project]
+        sets = ", ".join(f"{c} = ?" for c in cols if c in project)
+        with self.db.connect() as conn:
+            conn.execute(f"UPDATE projects SET {sets}, updated_at = ? WHERE id = ? AND user_id = ?",
+                         (*values, now(), project_id, user_id))
+            conn.execute("DELETE FROM scenes WHERE project_id = ?", (project_id,))
+            for row in scenes:
+                cols_in = [c for c in self.SCENE_COLUMNS if c in row]
+                conn.execute(f"INSERT INTO scenes(project_id, {', '.join(cols_in)}) "
+                             f"VALUES(?, {', '.join('?' for _ in cols_in)})",
+                             (project_id, *(row[c] for c in cols_in)))
+
+    def bump_scene(self, project_id: int, idx: int, correction: str | None = None) -> bool:
+        """Force regeneration of one scene's clip. ``correction`` (what the last take
+        got wrong) is kept for the next take's prompt; ``None`` leaves it as it is."""
+        sets = "version = version + 1, clip_status = 'pending', clip_error = NULL"
+        params: tuple = (project_id, idx)
+        if correction is not None:
+            sets += ", correction = ?"
+            params = (correction or None, project_id, idx)
+        return self.db.execute(f"UPDATE scenes SET {sets} WHERE project_id = ? AND idx = ?", params) > 0
 
     def update_scene(self, scene_id: int, **fields) -> None:
         if "narration_info" in fields:
@@ -242,8 +299,9 @@ class Repo:
         return [self._job_out(r) for r in rows]
 
     def jobs_ahead(self, job_id: int) -> int:
-        """Queued/running jobs (any user) that will run before ``job_id``."""
-        row = self.db.one("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running') AND id < ? "
+        """Queued jobs (any user) waiting before ``job_id``. Running jobs are not
+        counted: jobs run side by side, only video generation takes turns."""
+        row = self.db.one("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued' AND id < ? "
                           "AND kind != 'preview'", (job_id,))
         return int(row["n"]) if row else 0
 
@@ -272,6 +330,12 @@ class Repo:
         fields["updated_at"] = now()
         sets = ", ".join(f"{k} = ?" for k in fields)
         self.db.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*fields.values(), job_id))
+
+    def queued_jobs(self, limit: int = 50) -> list[dict]:
+        """Queued main-lane jobs, oldest first."""
+        rows = self.db.all("SELECT * FROM jobs WHERE status = 'queued' AND kind != 'preview' ORDER BY id LIMIT ?",
+                           (limit,))
+        return [self._job_out(r) for r in rows]
 
     def next_queued_job(self, preview: bool = False) -> dict | None:
         """Oldest queued job of one lane: main (everything else) or preview."""
