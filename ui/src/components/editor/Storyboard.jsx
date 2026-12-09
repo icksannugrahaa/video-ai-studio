@@ -200,7 +200,7 @@ function SceneCard({ scene, index, count, start, project, open, selected, busy, 
   );
 }
 
-export default function Storyboard({ project, scenes, setScenes, dirty, setDirty, busy, selected, onSelect,
+export default function Storyboard({ project, scenes, setScenes, dirty, setDirty, busy, checkingPrompt, selected, onSelect,
   onSave, onReset, onRegenerate, onPlan, saving, run }) {
   const t = useT();
   const [open, setOpen] = React.useState(() => new Set());
@@ -234,10 +234,19 @@ export default function Storyboard({ project, scenes, setScenes, dirty, setDirty
   const avgGen = timed.length ? timed.reduce((t, s) => t + s.clip_gen_seconds, 0) / timed.length : 0;
 
   if (!scenes.length) {
+    const o = project.options || {};
+    const autoMusic = o.music_mode === 'generate' && !o.music_file && project.music_model;
+    const hint = autoMusic && o.music_style === 'song'
+      ? t('sb.noStoryboardHintAutoSong', { model: project.music_model })
+      : autoMusic
+        ? t('sb.noStoryboardHintAutoMusic', { model: project.music_model })
+        : t('sb.noStoryboardHint');
     return (
       <Empty icon="layers" title={t('sb.noStoryboard')}>
-        <span>{t('sb.noStoryboardHint')}</span>
-        <Button className="primary" icon="sparkles" disabled={busy} onClick={onPlan} style={{ marginTop: 8 }}>{t('sb.planCta')}</Button>
+        <span>{hint}</span>
+        <Button className="primary" icon="sparkles" loading={checkingPrompt} disabled={busy} onClick={onPlan} style={{ marginTop: 8 }}>
+          {checkingPrompt ? t('fixer.checking') : t('sb.planCta')}
+        </Button>
       </Empty>
     );
   }
@@ -254,7 +263,9 @@ export default function Storyboard({ project, scenes, setScenes, dirty, setDirty
           <button className="btn ghost sm" onClick={() => setOpen(allOpen ? new Set() : new Set(scenes.map(keyOf)))}>
             {allOpen ? t('sb.collapseAll') : t('sb.expandAll')}
           </button>
-          <Button className="sm" icon="sparkles" disabled={busy} onClick={onPlan}>{t('sb.replanCta')}</Button>
+          <Button className="sm" icon="sparkles" loading={checkingPrompt} disabled={busy} onClick={onPlan}>
+            {checkingPrompt ? t('fixer.checking') : t('sb.replanCta')}
+          </Button>
         </div>
       </div>
 

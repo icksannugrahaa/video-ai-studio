@@ -267,9 +267,10 @@ input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--a
   display: grid; place-items: center; padding: 16px; animation: fade .15s ease-out;
 }
 .modal {
-  width: min(480px, 100%); background: var(--surface); border: 1px solid var(--line-2); border-radius: 18px;
+  width: min(480px, 100%); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--surface); border: 1px solid var(--line-2); border-radius: 18px;
   box-shadow: var(--shadow); padding: 22px; animation: pop .18s ease-out;
 }
+.modal.wide { width: min(620px, 100%); }
 .modal h2 { font-size: 18px; margin-bottom: 10px; }
 .modal .body { color: var(--muted); margin-bottom: 18px; }
 .modal .body strong { color: var(--text); }
@@ -288,8 +289,9 @@ input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--a
   color: var(--text); padding: 7px 12px; border-radius: 999px; cursor: pointer; font: inherit; font-size: 13px;
   transition: border-color .15s, background .15s;
 }
-.chip:hover { border-color: var(--accent); }
+.chip:hover:not(:disabled) { border-color: var(--accent); }
 .chip.active { border-color: var(--accent); background: var(--accent-soft); }
+.chip:disabled { opacity: .45; cursor: not-allowed; }
 .chip .ratio { border: 1.5px solid currentColor; border-radius: 3px; opacity: .85; flex: none; }
 .chip input { width: 70px; padding: 2px 6px; border-radius: 6px; font-size: 12.5px; }
 .choices { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
@@ -601,3 +603,11 @@ video { width: 100%; background: #000; border-radius: 10px; }
 .pcard:hover .pcard-delete, .pcard:focus-within .pcard-delete { opacity: 1; }
 .pcard-delete:hover { color: var(--bad); border-color: var(--bad); }
 @media (hover: none) { .pcard-delete { opacity: 1; } }
+
+/* prompt fixer review modal */
+.fixer-issues { display: flex; flex-direction: column; gap: 8px; }
+.fixer-issue {
+  padding: 10px 12px; border-radius: 10px; background: var(--surface-2);
+  border: 1px solid var(--line); border-left: 3px solid var(--warn);
+}
+.fixer-issue strong { display: block; font-size: 13px; margin-bottom: 2px; color: var(--text); }

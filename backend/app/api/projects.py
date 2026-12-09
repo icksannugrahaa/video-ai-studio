@@ -92,6 +92,15 @@ class MusicPromptBody(BaseModel):
     hint: str = Field(default="", max_length=500)
 
 
+class PromptReviewBody(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    genre: str = Field(default="auto", max_length=40)
+    preset: str = Field(default="tiktok", max_length=40)
+    target_seconds: int = Field(default=30, ge=5, le=3600)
+    language: str = Field(default="id-ID", max_length=20)
+    profile_id: int | None = None
+
+
 def _project(svc, user: dict, project_id: int) -> dict:
     project = svc.repo.project(user["id"], project_id)
     if not project:
@@ -254,6 +263,36 @@ def list_genres():
     return genres.public_list()
 
 
+@router.post("/projects/review-prompt")
+def review_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """Review a video prompt before planning/creating and suggest concrete AI-video fixes."""
+    profile = None
+    if body.profile_id is not None:
+        profile = svc.repo.profile(user["id"], body.profile_id)
+        if not profile:
+            raise HTTPException(400, "profil tidak ditemukan")
+    else:
+        profiles = svc.repo.profiles(user["id"])
+        profile = next((p for p in profiles if p.get("chat_model")), None)
+    if not profile or not profile.get("chat_model"):
+        raise HTTPException(400, "profil provider / model chat belum diatur")
+    client = svc.client_factory(profile["base_url"], svc.box.decrypt(profile["api_key_enc"]))
+    if hasattr(client, "http"):
+        client.chat_timeout = 300  # allow high-reasoning chat models + failover to finish thinking
+    try:
+        return planner.review_prompt(
+            client,
+            profile["chat_model"],
+            prompt=body.prompt,
+            genre=body.genre,
+            preset=body.preset,
+            target_seconds=int(body.target_seconds),
+            language=body.language,
+        )
+    except (ProviderError, planner.PlanError) as exc:
+        raise HTTPException(502, getattr(exc, "message", None) or str(exc)) from exc
+
+
 @router.post("/projects")
 def create_project(body: ProjectBody, user: dict = Depends(current_user), svc=Depends(services)):
     data = _validate(svc, user, body.model_dump())
@@ -352,6 +391,17 @@ class PlanBody(BaseModel):
     rewrite_song: bool = False
 
 
+def _music_resume_payload(svc, user: dict, project_id: int, model: str) -> dict:
+    """Reuse an unfinished router music job instead of paying for a second song."""
+    last = next((j for j in svc.repo.jobs_for_project(user["id"], project_id, limit=20) if j["kind"] == "music"), None)
+    if last and last["status"] in ("canceled", "failed"):
+        old = last.get("payload") or {}
+        if old.get("provider_job_id") and not old.get("saved") and not old.get("provider_failed") \
+                and old.get("music_model") == model:
+            return {"provider_job_id": old["provider_job_id"], "music_model": model}
+    return {}
+
+
 @router.post("/projects/{project_id}/plan")
 def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(current_user),
          svc=Depends(services)):
@@ -370,6 +420,15 @@ def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(cur
         svc.repo.clear_scenes(project_id)
         backups.clear_results(root)
         svc.repo.update_project(user["id"], project_id, {"status": "draft"})
+    if (planner.is_song(project["options"])
+            and project["options"].get("music_mode") == "generate"
+            and not project["options"].get("music_file")):
+        model = _music_model(svc, user, project)
+        if model:
+            # Auto-song: make lyrics + song first; the music job queues storyboard planning next.
+            payload = _music_resume_payload(svc, user, project_id, model)
+            job = _queue(svc, user, project, "music", payload)
+            return {**job, "music_started": True}
     job = _queue(svc, user, project, "plan")
     if project["options"].get("plan_after_song"):  # planned by hand: the upload no longer has to
         svc.repo.update_project(user["id"], project_id, {"options": {"plan_after_song": False}})
@@ -433,13 +492,7 @@ def generate_music(project_id: int, user: dict = Depends(current_user), svc=Depe
     if svc.repo.active_job(project_id):
         raise HTTPException(409, "masih ada job berjalan untuk project ini")
     svc.repo.update_project(user["id"], project_id, {"options": {"music_mode": "generate"}})
-    payload = {}
-    last = next((j for j in svc.repo.jobs_for_project(user["id"], project_id, limit=20) if j["kind"] == "music"), None)
-    if last and last["status"] in ("canceled", "failed"):
-        old = last.get("payload") or {}
-        if old.get("provider_job_id") and not old.get("saved") and not old.get("provider_failed") \
-                and old.get("music_model") == model:
-            payload = {"provider_job_id": old["provider_job_id"], "music_model": model}  # same song, not paid twice
+    payload = _music_resume_payload(svc, user, project_id, model)
     _queue(svc, user, _project(svc, user, project_id), "music", payload)
     return _detail(svc, user, _project(svc, user, project_id))
 

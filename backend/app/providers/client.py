@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import requests
 
-CHAT_TIMEOUT = 180  # longest silence between bytes of a chat stream
+CHAT_TIMEOUT = 420  # longest silence between bytes of a chat stream (allows Neon High + 2-account failover)
 CHAT_MAX_WAIT = 15 * 60
 RETRYABLE_STATUS = (408, 409, 425, 429)
 TTS_TIMEOUT = 120
@@ -146,7 +146,7 @@ class ProviderClient:
             headers=self._headers(),
             json={"model": model, "messages": messages, "temperature": temperature,
                   "max_tokens": max_tokens, "stream": True},
-            timeout=CHAT_TIMEOUT,
+            timeout=getattr(self, "chat_timeout", CHAT_TIMEOUT),
             stream=True,
         )
         try:

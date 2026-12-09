@@ -2,6 +2,7 @@ import React from 'react';
 import { api, fileUrl } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import { Button, Empty, StatusBadge, Switch, fmtDuration, useDialog, useToast } from '../components/kit.jsx';
+import { isPromptReviewed, markPromptReviewed, reviewAndConfirmPrompt } from '../components/PromptFixer.jsx';
 import JobCard from '../components/editor/JobCard.jsx';
 import MusicPanel from '../components/editor/MusicPanel.jsx';
 import Player from '../components/editor/Player.jsx';
@@ -34,7 +35,7 @@ function Stepper({ steps }) {
 
 const songMode = (o) => o.music_mode === 'external' && o.music_style === 'song';
 const autoSong = (o) => o.music_mode === 'generate' && o.music_style === 'song';
-function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, onResume, onPreview, previewBusy, onRecompose }) {
+function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, onResume, onPreview, previewBusy, checkingPrompt, onRecompose }) {
   const t = useT();
   const total = project.scenes.length;
   const o = project.options;
@@ -54,7 +55,9 @@ function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, on
     text = t('next.autoSongText', { model: project.music_model || '—' });
     actions = (
       <>
-        <Button className="primary" icon="sparkles" disabled={!project.music_model} onClick={onMakeSong}>{t('music.autoGo')}</Button>
+        <Button className="primary" icon="sparkles" loading={checkingPrompt} disabled={!project.music_model} onClick={onMakeSong}>
+          {checkingPrompt ? t('fixer.checking') : t('music.autoGo')}
+        </Button>
         <Button icon="music" onClick={() => onTab('music')}>{t('next.openMusic')}</Button>
       </>
     );
@@ -70,17 +73,17 @@ function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, on
     actions = (
       <>
         <Button className="primary" icon="music" onClick={() => onTab('music')}>{t('next.openMusic')}</Button>
-        <Button icon="sparkles" onClick={onPlan}>{t('next.planWithoutSong')}</Button>
+        <Button icon="sparkles" loading={checkingPrompt} onClick={onPlan}>{checkingPrompt ? t('fixer.checking') : t('next.planWithoutSong')}</Button>
       </>
     );
   } else if (!total && songMode(o)) {
     title = t('next.songPlanTitle');
     text = t('next.songPlanText');
-    actions = <Button className="primary" icon="sparkles" onClick={onPlan}>{t('next.songPlanCta')}</Button>;
+    actions = <Button className="primary" icon="sparkles" loading={checkingPrompt} onClick={onPlan}>{checkingPrompt ? t('fixer.checking') : t('next.songPlanCta')}</Button>;
   } else if (!total) {
     title = t('next.planTitle');
     text = t('next.planText');
-    actions = <Button className="primary" icon="sparkles" onClick={onPlan}>{t('next.planCta')}</Button>;
+    actions = <Button className="primary" icon="sparkles" loading={checkingPrompt} onClick={onPlan}>{checkingPrompt ? t('fixer.checking') : t('next.planCta')}</Button>;
   } else if (clipsReady === 0) {
     icon = 'play';
     title = t('next.renderTitle');
@@ -156,6 +159,8 @@ export default function ProjectEditor({ projectId }) {
   const [scenes, setScenes] = React.useState([]);
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [checkingPrompt, setCheckingPrompt] = React.useState(false);
+  const checkingRef = React.useRef(false);
   const [tab, setTab] = React.useState('storyboard');
   const guideKey = `rebuild-guide-${projectId}`;
   const [guide, setGuideState] = React.useState(() => {
@@ -362,10 +367,57 @@ export default function ProjectEditor({ projectId }) {
     await run(() => api.post(`/projects/${projectId}/render`, { confirm: true }), resume ? t('editor.renderResumed') : t('editor.renderStarted'));
   }
 
+  async function ensurePromptReviewed() {
+    const trimmed = (project.prompt || '').trim();
+    if (!trimmed || !project.profile_id || isPromptReviewed(project.id, trimmed)) return true;
+    if (checkingRef.current) return false;
+    checkingRef.current = true;
+    setCheckingPrompt(true);
+    try {
+      const res = await reviewAndConfirmPrompt({
+        prompt: project.prompt,
+        genre: o.genre || 'auto',
+        preset: project.preset,
+        target_seconds: project.target_seconds,
+        language: project.language,
+        profile_id: project.profile_id,
+        dialog,
+        toast,
+        t,
+        mode: 'beforeStart',
+      });
+      if (res.action === 'cancel') return false;
+      if (res.action === 'apply' && res.prompt.trim() !== trimmed) {
+        const updated = await run(() => api.patch(`/projects/${projectId}`, { prompt: res.prompt }), t('fixer.applied'));
+        if (!updated) return false;
+      }
+      if (res.reviewed) markPromptReviewed(project.id, res.prompt);
+      return true;
+    } finally {
+      checkingRef.current = false;
+      setCheckingPrompt(false);
+    }
+  }
+
+  async function startMakeSong() {
+    if (!(await ensurePromptReviewed())) return;
+    await run(() => api.post(`/projects/${projectId}/music-generate`), t('music.autoStarted', { model: project.music_model }));
+  }
+
   async function plan() {
     askNotifyPermission();
+    if (!(await ensurePromptReviewed())) return;
     if (!project.scenes.length) {
-      await run(() => api.post(`/projects/${projectId}/plan`), t('editor.planStarted'));
+      const res = await run(() => api.post(`/projects/${projectId}/plan`));
+      if (res) {
+        if (res.music_started || res.kind === 'music') {
+          toast(t('editor.buildAllSongStarted', { model: project.music_model }), 'ok');
+        } else if (o.music_mode === 'generate' && !o.music_file && project.music_model) {
+          toast(t('editor.buildAllMusicStarted', { model: project.music_model }), 'ok');
+        } else {
+          toast(t('editor.planStarted'), 'ok');
+        }
+      }
       return;
     }
     if (o.music_style === 'song') {
@@ -536,9 +588,9 @@ export default function ProjectEditor({ projectId }) {
           <Player project={project} source={source} setSource={setSource} selected={selected} />
           {!busy && !guide && (
             <NextStep project={project} clipsReady={clipsReady} onTab={setTab} onPlan={plan}
-              onMakeSong={() => run(() => api.post(`/projects/${projectId}/music-generate`), t('music.autoStarted', { model: project.music_model }))}
+              onMakeSong={startMakeSong}
               onRender={() => startRender(false)} onResume={() => startRender(true)}
-              onPreview={startPreview} previewBusy={previewBusy}
+              onPreview={startPreview} previewBusy={previewBusy} checkingPrompt={checkingPrompt}
               onRecompose={() => run(() => api.post(`/projects/${projectId}/compose`), t('music.composing'))} />
           )}
           {!busy && hasFinal && <SummaryCard project={project} onSelectScene={selectScene} />}
@@ -563,7 +615,7 @@ export default function ProjectEditor({ projectId }) {
 
           {tab === 'storyboard' && (
             <Storyboard project={project} scenes={scenes} setScenes={setScenes} dirty={dirty} setDirty={setDirty}
-              busy={busy} selected={selected} onSelect={selectScene} onSave={saveScenes} onReset={resetScenes}
+              busy={busy} checkingPrompt={checkingPrompt} selected={selected} onSelect={selectScene} onSave={saveScenes} onReset={resetScenes}
               onRegenerate={regenerate} onPlan={plan} saving={saving} run={run} />
           )}
           {tab === 'music' && (

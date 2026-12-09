@@ -33,9 +33,11 @@ from app.security import SecretBox
 log = logging.getLogger("sav.engine")
 # Quality first (agreed with the user, 2026-11-29: development spends what a right video needs).
 CLIP_ATTEMPTS = 5  # provider failures (no clip came back); a wrong clip is retaken up to MAX_TAKES
-# Takes of one clip (the first included) while any check still finds something wrong: the row, what the
-# container holds, a placing out of time, a missing object or a broken seam. Each take is a billed clip.
-MAX_TAKES = 10
+# Takes of one clip (the first included) while any check still finds something wrong: at most 3 retakes
+# (4 takes total) for blocking issues, and at most 1 retake (2 takes total) when only a container count is off.
+MAX_TAKES = 4
+NON_BLOCKING_MAX_TAKES = 2
+KEYFRAME_PROVIDER_FAILS = 2  # consecutive image-provider errors (e.g. 524 bursts) before skipping keyframe
 # Back-off before retry 2 and 3: upstream rate limits / busy queues need time,
 # instant retries just fail the same way (seen live: CodeBuddy 429 bursts).
 CLIP_RETRY_DELAYS = (30, 90)
@@ -134,6 +136,7 @@ def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, f
         fade_in = fades[i - 1] / 2 if i else 0.0
         fade_out = fades[i] / 2 if i < count - 1 else 0.0
         boundary += slots[i]
+        edges = fade_in + fade_out
         active = min(seconds, usable + fade_out)
         if i == count - 1:
             length = total - start
@@ -148,7 +151,6 @@ def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, f
         else:
             # as close to the clip's own speed as keeps the cut within FLEX_DRIFT of
             # the lyric line; past that, as close as the speed range allows
-            edges = fade_in + fade_out
             low = (boundary - FLEX_DRIFT - start + edges) / active if active else 1.0
             high = (boundary + FLEX_DRIFT - start + edges) / active if active else 1.0
             speed = min(max(1.0, low), high) if low <= high else 1.0
@@ -158,6 +160,13 @@ def flex_plan(slots: list[float], fades: list[float], clips: list[tuple[float, f
                 # too long even played faster: cut its tail so the cut lands just after the line
                 speed = 1.0
                 active = max(0.1, boundary + FLEX_DRIFT - start + edges)
+                length = active - edges
+            elif start + length < boundary - FLEX_MAX_LAG and seconds > active:
+                # too early even played slower (seen live, project 22: an 8 s scene 1 in a 7 s slot
+                # was trimmed to 5.25 s active, starting scene 2 1.75 s before its lyric): keep more
+                # of the clip's own frames so the cut stays within FLEX_DRIFT of the lyric line
+                speed = 1.0
+                active = min(seconds, boundary - start + edges)
                 length = active - edges
         if length < MIN_FLEX_SCENE:
             return None
@@ -332,7 +341,14 @@ class Engine:
         if board.get("music_prompt") and not lyrics:  # a song prompt carries the lyrics: keep it
             update["options"]["music_prompt"] = board["music_prompt"]
         self.repo.update_project(job["user_id"], project["id"], update)
-        return {"scenes": len(board["scenes"]), **diff}
+        music_queued = False
+        if (project["options"].get("music_mode") == "generate"
+                and not self._is_song(project)
+                and not project["options"].get("music_file")
+                and (profile.get("music_model") or "").strip()):
+            self.repo.create_job(job["user_id"], project["id"], "music", {})
+            music_queued = True
+        return {"scenes": len(board["scenes"]), "music_queued": music_queued, **diff}
 
     def _season(self, job, project, profile, client, board: dict, episodes: int) -> dict:
         """Season outline for a new series when the storyboard reply had none. The
@@ -772,11 +788,13 @@ class Engine:
                     break
             except media.MediaError as exc:
                 last_error = f"file video tidak valid: {exc}"
-            log.warning("scene %s attempt %s failed", scene["idx"], attempt)
+            log.warning("scene %s attempt %s failed: %s", scene["idx"], attempt,
+                        " ".join((last_error or "").split())[:300])
             if attempt < CLIP_ATTEMPTS:
                 delay = CLIP_RETRY_DELAYS[min(attempt, len(CLIP_RETRY_DELAYS)) - 1]
+                snippet = " ".join((last_error or "").split())[:220]
                 self._progress(job, self.repo.job(job["id"])["progress"],
-                               f"Scene {scene['idx'] + 1} gagal ({(last_error or '')[:80]}), coba lagi dalam {delay} detik…")
+                               f"Scene {scene['idx'] + 1} gagal ({snippet}), coba lagi dalam {delay} detik…")
                 self._sleep(job, delay)
         self.repo.update_scene(scene["id"], clip_status="failed", clip_error=(last_error or "gagal")[:300])
         raise JobFailed(f"Scene {scene['idx'] + 1} gagal: {last_error}")
@@ -829,7 +847,11 @@ class Engine:
         if not clip_file:
             return False
         try:
-            return bool(json.loads(ws.path(f"{clip_file}.json").read_text(encoding="utf-8")).get("compact"))
+            data = json.loads(ws.path(f"{clip_file}.json").read_text(encoding="utf-8"))
+            if not data.get("compact"):
+                return False
+            prompt = data.get("prompt") or ""
+            return (not prompt) or ("kneels between" in prompt) or ("kneels beside" in prompt)
         except (OSError, ValueError):
             return False
 
@@ -1098,6 +1120,22 @@ class Engine:
             return seed, None
         shot, opts = scene["visual_prompt"], project["options"]
         if seed is None:
+            # A later non-counting cut (e.g. closing celebration wide shot) whose
+            # chain never moves objects should stay on the video model's own look
+            # instead of introducing a text-to-image model's different contrast/palette.
+            if scene["idx"] > 0 and not planner.moves_objects(shot):
+                ordered = self.repo.scenes(project["id"])
+                following_moves = False
+                for later in ordered:
+                    if later["idx"] <= scene["idx"]:
+                        continue
+                    if not later.get("continues"):
+                        break
+                    if planner.moves_objects(later["visual_prompt"]):
+                        following_moves = True
+                        break
+                if not following_moves:
+                    return None, None
             checks = planner.start_checks(shot)
             if not (checks and planner.has_bible(opts)):
                 return None, None
@@ -1139,17 +1177,21 @@ class Engine:
         raw = path.with_suffix(".raw")
         label = "awal" if kind == "start" else "akhir"
         fix = ""  # what the last drawing got wrong, for the next try
+        provider_errors = 0
         for attempt in range(1, KEYFRAME_TRIES + 1):
             self._progress(job, self.repo.job(job["id"])["progress"],
                            f"Scene {scene['idx'] + 1}: membuat frame {label} ({attempt}/{KEYFRAME_TRIES})…")
             try:
                 raw.write_bytes(make(fix))
                 media.fit_image(raw, path, *size)
+                provider_errors = 0
             except ProviderError as exc:
                 if exc.status == 499:
                     raise JobCanceled() from exc
-                log.warning("scene %s %s keyframe attempt %s failed (%s)", scene["idx"], kind, attempt, exc.status)
-                if not exc.retryable:
+                log.warning("scene %s %s keyframe attempt %s failed (%s): %s", scene["idx"], kind, attempt, exc.status,
+                            " ".join((exc.message or "").split())[:220])
+                provider_errors += 1
+                if not exc.retryable or provider_errors >= KEYFRAME_PROVIDER_FAILS:
                     break
                 continue
             except media.MediaError:
@@ -1181,7 +1223,8 @@ class Engine:
                 if exc.status == 499 or not exc.retryable:
                     raise
                 failure = exc
-                log.warning("scene %s retake request %s failed (%s)", scene["idx"], attempt, exc.status)
+                log.warning("scene %s retake request %s failed (%s): %s", scene["idx"], attempt, exc.status,
+                            " ".join((exc.message or "").split())[:220])
                 if attempt < CLIP_ATTEMPTS:
                     self._sleep(job, CLIP_RETRY_DELAYS[min(attempt, len(CLIP_RETRY_DELAYS)) - 1])
         raise failure
@@ -1242,6 +1285,11 @@ class Engine:
             history.append(best)
             for extra in range(1, MAX_TAKES):
                 if not (best[1] or []) and best[2] <= media.SEAM_BREAK:
+                    break
+                # Container-only counts (heaped objects occluded behind a basket rim) get at most 1 retake,
+                # never burning all MAX_TAKES on a non-blocking visual occlusion.
+                if (extra >= NON_BLOCKING_MAX_TAKES and not planner.blocking(best[1] or [])
+                        and best[2] <= media.SEAM_BREAK):
                     break
                 self._progress(job, self.repo.job(job["id"])["progress"],
                                f"Scene {scene['idx'] + 1} tidak sesuai, generate ulang "
