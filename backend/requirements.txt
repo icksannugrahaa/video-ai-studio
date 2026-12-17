@@ -5,6 +5,7 @@ python-multipart>=0.0.9
 itsdangerous>=2.1
 cryptography>=42
 requests>=2.31
+httpx>=0.27  # YouTube publishing client (app/publishing/youtube.py)
 Pillow>=10
 numpy>=1.24
 # reference videos from TikTok / YouTube / FB / X / Threads links (pure Python; update often, sites change)
