@@ -7,7 +7,7 @@ from app.db import Database, dumps, loads, now
 from app.security import hash_password, hash_token, new_api_token
 
 PROFILE_FIELDS = ("name", "base_url", "chat_model", "video_model", "tts_model", "image_model", "vision_model",
-                  "music_model", "vision_fallbacks",
+                  "music_model", "vision_fallbacks", "stt_model",
                   "tts_voice", "clip_seconds")
 PROJECT_FIELDS = ("title", "prompt", "preset", "target_seconds", "language", "profile_id")
 DEFAULT_OPTIONS = {
@@ -35,6 +35,7 @@ DEFAULT_OPTIONS = {
     "transition": 0.5,           # crossfade seconds between scenes that change place (0 = hard cut)
     "transition_set": False,     # the user picked the transition (else the genre's default is used)
     "parallel_clips": False,     # independent chains generate side by side (up to SAV_CLIP_CONCURRENCY)
+    "reference_video": "",       # breakdown of a reference video (pipeline/inspire.py) the planner recreates
 }
 
 
@@ -101,12 +102,12 @@ class Repo:
     def create_profile(self, user_id: int, data: dict, api_key_enc: str) -> int:
         return self.db.execute(
             "INSERT INTO profiles(user_id, name, base_url, api_key_enc, chat_model, video_model, tts_model, "
-            "image_model, vision_model, music_model, vision_fallbacks, tts_voice, clip_seconds, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "image_model, vision_model, music_model, vision_fallbacks, stt_model, tts_voice, clip_seconds, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (user_id, data["name"], data["base_url"], api_key_enc, data.get("chat_model", ""),
              data.get("video_model", ""), data.get("tts_model", ""), data.get("image_model", ""),
              data.get("vision_model", ""), data.get("music_model", ""), data.get("vision_fallbacks", ""),
-             data.get("tts_voice", ""), int(data.get("clip_seconds") or 5), now()),
+             data.get("stt_model", ""), data.get("tts_voice", ""), int(data.get("clip_seconds") or 5), now()),
         )
 
     def profiles(self, user_id: int) -> list[dict]:
@@ -354,3 +355,197 @@ class Repo:
     def job_status(self, job_id: int) -> str:
         row = self.db.one("SELECT status FROM jobs WHERE id = ?", (job_id,))
         return row["status"] if row else "missing"
+
+    # ── social accounts (YouTube / future social platforms) ────────────
+    @staticmethod
+    def _social_account_out(row: dict, *, include_creds: bool = False) -> dict:
+        out = dict(row)
+        out["meta"] = loads(out.pop("meta_json"), {})
+        out["is_default"] = bool(out.get("is_default"))
+        if not include_creds:
+            out.pop("creds_enc", None)
+        return out
+
+    def social_accounts(self, user_id: int, platform: str | None = None) -> list[dict]:
+        if platform:
+            rows = self.db.all(
+                "SELECT * FROM social_accounts WHERE user_id = ? AND platform = ? "
+                "ORDER BY is_default DESC, id DESC",
+                (user_id, platform),
+            )
+        else:
+            rows = self.db.all(
+                "SELECT * FROM social_accounts WHERE user_id = ? ORDER BY platform, is_default DESC, id DESC",
+                (user_id,),
+            )
+        return [self._social_account_out(r) for r in rows]
+
+    def social_account(self, user_id: int, account_id: int, *, include_creds: bool = False) -> dict | None:
+        row = self.db.one("SELECT * FROM social_accounts WHERE id = ? AND user_id = ?", (account_id, user_id))
+        return self._social_account_out(row, include_creds=include_creds) if row else None
+
+    def default_social_account(self, user_id: int, platform: str, *, include_creds: bool = False) -> dict | None:
+        row = self.db.one(
+            "SELECT * FROM social_accounts WHERE user_id = ? AND platform = ? "
+            "ORDER BY is_default DESC, id DESC LIMIT 1",
+            (user_id, platform),
+        )
+        return self._social_account_out(row, include_creds=include_creds) if row else None
+
+    def upsert_social_account(
+        self,
+        user_id: int,
+        platform: str,
+        external_id: str,
+        *,
+        name: str,
+        handle: str = "",
+        avatar_url: str = "",
+        creds_enc: str,
+        meta: dict | None = None,
+        status: str = "connected",
+        last_error: str = "",
+    ) -> dict:
+        ts = now()
+        existing = self.db.one(
+            "SELECT * FROM social_accounts WHERE user_id = ? AND platform = ? AND external_id = ?",
+            (user_id, platform, external_id),
+        )
+        if existing:
+            merged_meta = {**loads(existing.get("meta_json"), {}), **(meta or {})}
+            self.db.execute(
+                "UPDATE social_accounts SET name = ?, handle = ?, avatar_url = ?, creds_enc = ?, "
+                "meta_json = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                (name, handle, avatar_url, creds_enc, dumps(merged_meta), status, last_error, ts, existing["id"]),
+            )
+            return self.social_account(user_id, existing["id"])  # type: ignore[return-value]
+        has_any = self.db.one(
+            "SELECT 1 AS ok FROM social_accounts WHERE user_id = ? AND platform = ? LIMIT 1",
+            (user_id, platform),
+        )
+        is_default = 0 if has_any else 1
+        acc_id = self.db.execute(
+            "INSERT INTO social_accounts(user_id, platform, external_id, name, handle, avatar_url, creds_enc, "
+            "meta_json, is_default, status, last_error, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (user_id, platform, external_id, name, handle, avatar_url, creds_enc,
+             dumps(meta or {}), is_default, status, last_error, ts, ts),
+        )
+        return self.social_account(user_id, acc_id)  # type: ignore[return-value]
+
+    def update_social_account(self, user_id: int, account_id: int, **fields) -> dict | None:
+        if "meta" in fields:
+            fields["meta_json"] = dumps(fields.pop("meta"))
+        if "is_default" in fields:
+            fields["is_default"] = 1 if fields["is_default"] else 0
+        fields["updated_at"] = now()
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE social_accounts SET {sets} WHERE id = ? AND user_id = ?",
+                        (*fields.values(), account_id, user_id))
+        return self.social_account(user_id, account_id)
+
+    def set_default_social_account(self, user_id: int, account_id: int) -> dict | None:
+        acc = self.social_account(user_id, account_id)
+        if not acc:
+            return None
+        with self.db.connect() as conn:
+            conn.execute("UPDATE social_accounts SET is_default = 0 WHERE user_id = ? AND platform = ?",
+                         (user_id, acc["platform"]))
+            conn.execute("UPDATE social_accounts SET is_default = 1, updated_at = ? WHERE id = ? AND user_id = ?",
+                         (now(), account_id, user_id))
+        return self.social_account(user_id, account_id)
+
+    def delete_social_account(self, user_id: int, account_id: int) -> bool:
+        acc = self.social_account(user_id, account_id)
+        if not acc:
+            return False
+        deleted = self.db.execute("DELETE FROM social_accounts WHERE id = ? AND user_id = ?", (account_id, user_id)) > 0
+        if deleted and acc["is_default"]:
+            nxt = self.db.one(
+                "SELECT id FROM social_accounts WHERE user_id = ? AND platform = ? ORDER BY id DESC LIMIT 1",
+                (user_id, acc["platform"]),
+            )
+            if nxt:
+                self.db.execute("UPDATE social_accounts SET is_default = 1 WHERE id = ?", (nxt["id"],))
+        return deleted
+
+    # ── social posts (drafts, scheduled, uploaded/published) ───────────
+    @staticmethod
+    def _social_post_out(row: dict) -> dict:
+        out = dict(row)
+        out["payload"] = loads(out.pop("payload_json"), {})
+        out["remote"] = loads(out.pop("remote_json"), {})
+        return out
+
+    def social_posts_for_project(self, user_id: int, project_id: int, platform: str | None = None) -> list[dict]:
+        if platform:
+            rows = self.db.all(
+                "SELECT * FROM social_posts WHERE user_id = ? AND project_id = ? AND platform = ? "
+                "ORDER BY id DESC",
+                (user_id, project_id, platform),
+            )
+        else:
+            rows = self.db.all(
+                "SELECT * FROM social_posts WHERE user_id = ? AND project_id = ? ORDER BY id DESC",
+                (user_id, project_id),
+            )
+        return [self._social_post_out(r) for r in rows]
+
+    def social_post(self, user_id: int, post_id: int) -> dict | None:
+        row = self.db.one("SELECT * FROM social_posts WHERE id = ? AND user_id = ?", (post_id, user_id))
+        return self._social_post_out(row) if row else None
+
+    def create_social_post(
+        self,
+        user_id: int,
+        project_id: int,
+        *,
+        account_id: int | None = None,
+        platform: str = "youtube",
+        status: str = "draft",
+        payload: dict | None = None,
+    ) -> dict:
+        ts = now()
+        post_id = self.db.execute(
+            "INSERT INTO social_posts(user_id, project_id, account_id, platform, status, payload_json, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (user_id, project_id, account_id, platform, status, dumps(payload or {}), ts, ts),
+        )
+        return self.social_post(user_id, post_id)  # type: ignore[return-value]
+
+    def update_social_post(self, user_id: int, post_id: int, **fields) -> dict | None:
+        if "payload" in fields:
+            fields["payload_json"] = dumps(fields.pop("payload"))
+        if "remote" in fields:
+            fields["remote_json"] = dumps(fields.pop("remote"))
+        fields["updated_at"] = now()
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE social_posts SET {sets} WHERE id = ? AND user_id = ?",
+                        (*fields.values(), post_id, user_id))
+        return self.social_post(user_id, post_id)
+
+    def delete_social_post(self, user_id: int, post_id: int) -> bool:
+        return self.db.execute("DELETE FROM social_posts WHERE id = ? AND user_id = ?", (post_id, user_id)) > 0
+
+    def latest_publish_by_project(self, user_id: int) -> dict[int, dict]:
+        """Most recent social post per project (used for quick status badges on project cards)."""
+        rows = self.db.all(
+            "SELECT p.* FROM social_posts p "
+            "INNER JOIN (SELECT project_id, MAX(id) AS max_id FROM social_posts WHERE user_id = ? "
+            "GROUP BY project_id) m ON p.id = m.max_id",
+            (user_id,),
+        )
+        out: dict[int, dict] = {}
+        for r in rows:
+            post = self._social_post_out(r)
+            out[post["project_id"]] = {
+                "id": post["id"],
+                "platform": post["platform"],
+                "status": post["status"],
+                "external_id": post["external_id"],
+                "external_url": post["external_url"],
+                "studio_url": post["studio_url"],
+                "publish_at": (post.get("payload") or {}).get("publish_at") or (post.get("remote") or {}).get("publishAt") or "",
+                "updated_at": post["updated_at"],
+            }
+        return out

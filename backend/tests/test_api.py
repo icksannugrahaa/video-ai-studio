@@ -109,7 +109,7 @@ def test_models_grouped_by_field_and_draft_probe(client, fake_client):
     profile = _profile(client)
     by_field = client.get(f"/api/profiles/{profile['id']}/models").json()["by_field"]
     assert by_field == {"chat": ["kimi"], "video": ["seedance-2.5"], "tts": ["edge-tts"], "image": [],
-                        "music": ["lyria-3.5"]}
+                        "music": ["lyria-3.5"], "stt": []}
     draft = client.post("/api/profiles/models", json={"base_url": "https://ai.example.com", "api_key": "sk-new"})
     assert draft.status_code == 200 and draft.json()["by_field"]["video"] == ["seedance-2.5"]
     reuse = client.post("/api/profiles/models", json={"base_url": "https://ai.example.com", "profile_id": profile["id"]})
@@ -154,3 +154,48 @@ def test_every_take_of_a_clip_can_be_played(app, client):
         assert _FILE_RE.match(name), name
     for name in ("clips/../app.db", "clips/scene_2_v2_retake2.mp4.bak", "keyframes/scene_0_v1_start.png", "../x"):
         assert not _FILE_RE.match(name), name
+
+
+def test_review_project_prompt_flags_pitfalls_and_accepts_clean_prompts(client, fake_client, monkeypatch):
+    import json
+    login(client)
+    # Without a profile, review-prompt returns 400 clearly
+    assert client.post("/api/projects/review-prompt", json={"prompt": "hitung bola pakai jari"}).status_code == 400
+
+    profile = _profile(client)
+    replies = [
+        json.dumps({
+            "ok": False,
+            "summary": "Ada 2 bagian yang rawan glitch di model video AI.",
+            "issues": [
+                {"title": "Menghitung dengan jari", "detail": "Model video sering salah jumlah jari."},
+                {"title": "Kondisi jika salah", "detail": "Aksi bersyarat sulit dieksekusi di klip pendek."},
+            ],
+            "improved_prompt": "Ibu guru mengajar berhitung 1 sampai 5 dengan bola merah seragam di meja kelas.",
+        }),
+        json.dumps({
+            "ok": True,
+            "summary": "Prompt sudah jelas dan siap dirender.",
+            "issues": [],
+            "improved_prompt": "Ibu guru mengajar berhitung 1 sampai 5 dengan bola merah seragam di meja kelas.",
+        }),
+    ]
+    monkeypatch.setattr(fake_client, "chat", lambda self, *a, **kw: replies.pop(0))
+
+    bad = client.post("/api/projects/review-prompt", json={
+        "prompt": "murid hitung pakai jari jika salah ibu guru menoleh",
+        "genre": "kids",
+        "preset": "youtube",
+        "target_seconds": 60,
+        "profile_id": profile["id"],
+    })
+    assert bad.status_code == 200, bad.text
+    body = bad.json()
+    assert body["ok"] is False and len(body["issues"]) == 2
+    assert "bola merah seragam" in body["improved_prompt"]
+
+    good = client.post("/api/projects/review-prompt", json={
+        "prompt": "Ibu guru mengajar berhitung 1 sampai 5 dengan bola merah seragam di meja kelas.",
+        "genre": "kids",
+    })
+    assert good.status_code == 200 and good.json()["ok"] is True and good.json()["issues"] == []

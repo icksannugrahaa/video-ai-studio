@@ -13,11 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.api import auth, profiles, projects
+from app.api import auth, inspire, profiles, projects, publish
 from app.config import ROOT_DIR, Settings, load_settings
 from app.db import Database
 from app.engine import Engine
 from app.providers import ProviderClient
+from app.publishing.youtube import YouTubeClient
 from app.repo import Repo
 from app.security import SecretBox
 from app.worker import Worker
@@ -35,9 +36,11 @@ class Services:
     engine: Engine
     worker: Worker
     client_factory: object
+    youtube_client: YouTubeClient
 
 
 def create_app(settings: Settings | None = None, *, client_factory=ProviderClient,
+               youtube_client: YouTubeClient | None = None,
                start_worker: bool = True) -> FastAPI:
     settings = settings or load_settings()
     settings.projects_dir.mkdir(parents=True, exist_ok=True)
@@ -45,9 +48,10 @@ def create_app(settings: Settings | None = None, *, client_factory=ProviderClien
     repo = Repo(db)
     repo.ensure_admin(settings.admin_username, settings.admin_password)
     box = SecretBox(settings.secret_key)
-    engine = Engine(settings, repo, box, client_factory=client_factory)
+    yt_client = youtube_client or YouTubeClient()
+    engine = Engine(settings, repo, box, client_factory=client_factory, youtube_client=yt_client)
     worker = Worker(repo, engine)
-    svc = Services(settings, db, repo, box, engine, worker, client_factory)
+    svc = Services(settings, db, repo, box, engine, worker, client_factory, yt_client)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -58,6 +62,7 @@ def create_app(settings: Settings | None = None, *, client_factory=ProviderClien
 
     app = FastAPI(title="sandroid-ai-video", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.state.services = svc
+    app.state.inspire = inspire.Tasks()
     app.add_middleware(SessionMiddleware, secret_key=settings.secret_key, session_cookie="sav_session",
                        max_age=14 * 24 * 3600, same_site="lax", https_only=settings.cookie_secure)
 
@@ -77,7 +82,7 @@ def create_app(settings: Settings | None = None, *, client_factory=ProviderClien
         log.exception("unhandled error", exc_info=exc)
         return JSONResponse({"error": "kesalahan internal"}, status_code=500)
 
-    for module in (auth, profiles, projects):
+    for module in (auth, profiles, projects, publish, inspire):
         app.include_router(module.router, prefix="/api")
 
     @app.get("/api/health")

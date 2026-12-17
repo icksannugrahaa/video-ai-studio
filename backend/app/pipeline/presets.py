@@ -18,6 +18,9 @@ PRESETS: dict[str, dict] = {
 
 # Video models only accept these aspect ratios; 4:5 renders from a 1:1 clip.
 MODEL_ASPECT = {"9:16": "9:16", "16:9": "16:9", "1:1": "1:1", "4:5": "1:1"}
+# Allowed short-side export resolutions (0 = server default SAV_RENDER_WIDTH).
+# 1440p (2K) and 2160p (4K) trigger YouTube's high-bitrate VP9/AV1 encoder.
+EXPORT_RESOLUTIONS = (0, 720, 1080, 1440, 2160)
 
 
 def _even(value: float) -> int:
@@ -38,6 +41,17 @@ def resolve(preset_id: str, short_side: int = 720) -> dict:
         height = _even(short_side * h_ratio / w_ratio)
     preset.update(width=width, height=height, model_aspect=MODEL_ASPECT[preset["aspect"]])
     return preset
+
+
+def resolve_export(preset_id: str, short_side: int = 720, export_resolution: int | None = None) -> dict:
+    """Final export dimensions: uses ``export_resolution`` when explicitly set
+    (720/1080/1440/2160), otherwise falls back to ``short_side``."""
+    try:
+        wanted = int(export_resolution or 0)
+    except (TypeError, ValueError):
+        wanted = 0
+    side = wanted if wanted in EXPORT_RESOLUTIONS and wanted > 0 else short_side
+    return resolve(preset_id, side)
 
 
 def public_list(short_side: int = 720) -> list[dict]:

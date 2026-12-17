@@ -1,6 +1,7 @@
 import React from 'react';
 import { api } from '../../api.js';
-import { Button, RatioIcon, Switch } from '../kit.jsx';
+import { Button, RatioIcon, Switch, useDialog, useToast } from '../kit.jsx';
+import { markPromptReviewed, reviewAndConfirmPrompt } from '../PromptFixer.jsx';
 import { useT } from '../../i18n.jsx';
 
 const LANGUAGES = [['id-ID', 'Indonesia'], ['en-US', 'English (US)'], ['en-GB', 'English (UK)'], ['ms-MY', 'Melayu'],
@@ -11,14 +12,24 @@ const pick = (p) => ({
   profile_id: p.profile_id || '', voice: p.options.voice || '', continuity: p.options.continuity,
   burn_subtitles: p.options.burn_subtitles, keep_clip_audio: p.options.keep_clip_audio,
   transition: p.options.transition ?? 0.5, parallel_clips: !!p.options.parallel_clips,
+  export_resolution: Number(p.options.export_resolution || 0), enhance_video: !!p.options.enhance_video,
   genre: p.options.genre || 'auto', episodes: p.options.episodes ?? 1,
 });
+const EXPORT_RES_CHOICES = [
+  [0, 'sp.resAuto'],
+  [1080, 'sp.res1080'],
+  [1440, 'sp.res1440'],
+  [2160, 'sp.res2160'],
+];
 const EPISODE_CHOICES = [[1, 'projects.single'], [0, 'projects.seriesAuto'], [3, 'projects.seriesN'], [5, 'projects.seriesN'], [10, 'projects.seriesN']];
 
 export default function SettingsPanel({ project, profiles, presets, genres = [], busy, run, onDelete }) {
   const t = useT();
+  const dialog = useDialog();
+  const toast = useToast();
   const [form, setForm] = React.useState(() => pick(project));
   const [saving, setSaving] = React.useState(false);
+  const [checking, setChecking] = React.useState(false);
   const saved = pick(project);
   const changed = Object.keys(form).some((k) => String(form[k]) !== String(saved[k]));
   const set = (k) => (v) => setForm((f) => ({ ...f, [k]: v }));
@@ -27,6 +38,24 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
   // the season is fixed once episode 1 has its outline; later episodes keep it
   const seasonFixed = (project.options.series_outline?.episodes?.length || 0) > 0;
 
+  async function checkPrompt() {
+    if (checking || !form.prompt.trim()) return;
+    setChecking(true);
+    const res = await reviewAndConfirmPrompt({
+      prompt: form.prompt, genre: form.genre, preset: form.preset, target_seconds: form.target_seconds,
+      language: form.language, profile_id: form.profile_id || profiles[0]?.id,
+      dialog, toast, t, mode: 'manual',
+    });
+    setChecking(false);
+    if (res.action === 'apply') {
+      set('prompt')(res.prompt);
+      markPromptReviewed(project.id, res.prompt);
+      toast(t('fixer.appliedUnsaved'), 'ok');
+    } else if (res.action === 'ok') {
+      markPromptReviewed(project.id, form.prompt);
+    }
+  }
+
   async function save() {
     setSaving(true);
     const result = await run(() => api.patch(`/projects/${project.id}`, {
@@ -34,6 +63,7 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
       profile_id: form.profile_id ? Number(form.profile_id) : null,
       options: { continuity: form.continuity, burn_subtitles: form.burn_subtitles, keep_clip_audio: form.keep_clip_audio,
         voice: form.voice, transition: Number(form.transition), parallel_clips: form.parallel_clips,
+        export_resolution: Number(form.export_resolution), enhance_video: form.enhance_video,
         genre: form.genre, ...(seasonFixed ? {} : { episodes: genre?.series ? Number(form.episodes) : 1 }) },
     }), t('settings.savedProject'));
     if (result) setForm(pick(result));
@@ -42,9 +72,18 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
 
   return (
     <div className="stack" style={{ gap: 20 }}>
-      <label className="field"><span>{t('sp.prompt')} <span className="hint">{t('sp.promptHint')}</span></span>
-        <textarea rows={3} value={form.prompt} onChange={(e) => set('prompt')(e.target.value)} />
-      </label>
+      <div className="stack tight">
+        <label className="field"><span>{t('sp.prompt')} <span className="hint">{t('sp.promptHint')}</span></span>
+          <textarea rows={3} value={form.prompt} onChange={(e) => set('prompt')(e.target.value)} />
+        </label>
+        <div className="row between" style={{ flexWrap: 'wrap' }}>
+          <span className="faint small">{t('fixer.settingsHint')}</span>
+          <Button type="button" className="sm" icon="wand" loading={checking}
+            disabled={busy || !form.prompt.trim() || !profiles.length} onClick={checkPrompt}>
+            {checking ? t('fixer.checking') : t('fixer.checkBtn')}
+          </Button>
+        </div>
+      </div>
 
       {genres.length > 0 && (
         <div>
@@ -111,7 +150,20 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
         <p className="faint small" style={{ margin: '8px 0 0' }}>{t('sp.transitionNote')}</p>
       </div>
 
+      <div>
+        <div className="opt-label">{t('sp.exportRes')}</div>
+        <div className="chips">
+          {EXPORT_RES_CHOICES.map(([v, label]) => (
+            <button type="button" key={v} className={`chip${Number(form.export_resolution) === v ? ' active' : ''}`}
+              onClick={() => set('export_resolution')(v)}>{t(label)}</button>
+          ))}
+        </div>
+        <p className="faint small" style={{ margin: '8px 0 0' }}>{t('sp.exportResHint')}</p>
+      </div>
+
       <div className="stack tight">
+        <Switch checked={form.enhance_video} onChange={set('enhance_video')} label={t('sp.enhanceVideo')}
+          hint={t('sp.enhanceVideoHint')} />
         <Switch checked={form.continuity} onChange={set('continuity')} label={t('sp.continuity')}
           hint={t('sp.continuityHint')} />
         <Switch checked={form.burn_subtitles} onChange={set('burn_subtitles')} label={t('sp.burnSubtitles')}

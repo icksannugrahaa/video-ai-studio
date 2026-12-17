@@ -25,6 +25,7 @@ from app.engine import Engine, JobCanceled, JobFailed
 from app.pipeline.media import MediaError
 from app.pipeline.planner import PlanError
 from app.providers import ProviderError
+from app.publishing.youtube import YouTubeError
 from app.repo import Repo
 
 log = logging.getLogger("sav.worker")
@@ -110,7 +111,7 @@ class Worker:
         except JobCanceled:
             self.repo.update_job(job["id"], status="canceled", message="Dibatalkan")
             return
-        except (JobFailed, PlanError, ProviderError, MediaError, ValueError) as exc:
+        except (JobFailed, PlanError, ProviderError, MediaError, YouTubeError, ValueError) as exc:
             message = getattr(exc, "message", None) or str(exc) or type(exc).__name__
             self.repo.update_job(job["id"], status="failed", message=message[:500])
             return

@@ -124,7 +124,7 @@ Semua path relatif ke `/api`. 🔒 = butuh token. 👑 = khusus admin.
 | POST | `/profiles` 🔒 | Buat profil (lihat body di bawah) |
 | PATCH | `/profiles/{id}` 🔒 | Ubah sebagian field; `api_key` kosong/tidak dikirim = tidak diganti |
 | DELETE | `/profiles/{id}` 🔒 | Hapus profil |
-| GET | `/profiles/{id}/models` 🔒 | Model dari endpoint, dikelompokkan: `by_field.chat/video/tts/image/music`. `video` dan `music` juga memuat model yang `capabilities`-nya menyebut `video`/`music` |
+| GET | `/profiles/{id}/models` 🔒 | Model dari endpoint, dikelompokkan: `by_field.chat/video/tts/image/music/stt`. `video` dan `music` juga memuat model yang `capabilities`-nya menyebut `video`/`music` |
 | POST | `/profiles/models` 🔒 | Probe model sebelum profil disimpan: `{"base_url","api_key"}` atau `{"base_url","profile_id"}` |
 
 ```json
@@ -171,6 +171,18 @@ POST /projects
 | `music_style` | `"instrumental"` | `instrumental` (backsound di bawah narasi) \| `song` (lirik menggantikan narasi) |
 | `music_volume` | `0.25` | Volume backsound 0–1 (otomatis turun saat narasi) |
 | `bible_character` / `bible_world` / `bible_style` | dibuat AI | Deskripsi tetap yang ditempel ke prompt **setiap** clip agar karakter & lokasi konsisten |
+| `reference_video` | `""` | Analisis video referensi (`result.reference` dari `/inspire`, maks 6000 karakter). Planner meniru hook, struktur, tempo, kamera, dan tampilannya; ide di `prompt` tetap menang |
+
+### Bantuan prompt
+
+| Method | Path | Keterangan |
+|---|---|---|
+| POST | `/projects/review-prompt` 🔒 | Cek jebakan AI-video di ide (hitung jari, teks di layar, kata pujian kosong, emosi tanpa aksi terlihat, …) + saran perbaikan. Body: `{"prompt","genre","preset","target_seconds","language","profile_id"}` |
+| POST | `/projects/enhance-prompt` 🔒 | Body sama. Ide singkat → brief: tema inti, tampilan, kamera, beat berwaktu, ending, prioritas MUST/SHOULD/OPTIONAL. Respons `{"enhanced_prompt","notes"}` |
+| POST | `/inspire` 🔒 | Multipart: `url` (TikTok, YouTube, Facebook, Instagram, X, Threads, … lewat yt-dlp) **atau** `file` (video, maks 200 MB, maks 15 menit), plus `hint`, `language`, `target_seconds`, `profile_id` (opsional). Mulai analisis di background → `{"id","status","progress","message"}`. Satu analisis berjalan per user |
+| GET | `/inspire/{id}` 🔒 | Status analisis. Saat `status: "done"`, `result` berisi `analysis` (hook, tempo, kamera, cahaya, beat, …), `idea` (`idea_prompt`, `keep`, `change`, `unverified`, `genre`), `reference` (teks untuk `options.reference_video`), `transcript`, `transcript_note`. Video dihapus setelah selesai; task disimpan di memori 1 jam |
+
+Analisis memakai `vision_model` profil (kosong = model chat, lalu `vision_fallbacks`). Frame dikirim sebagai satu gambar contact sheet, lalu sebagai gambar terpisah jika gagal. Suara ditranskripsi bila profil punya `stt_model` (`POST /v1/audio/transcriptions` di provider). Tautan ke jaringan lokal ditolak. Video yang butuh login bisa memakai cookies lewat `SAV_YTDLP_COOKIES`.
 
 ### Storyboard & render
 

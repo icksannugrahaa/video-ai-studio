@@ -207,7 +207,7 @@ function Dialog({ spec, onClose }) {
   const submit = (e) => { e.preventDefault(); onClose(spec.input ? value : true); };
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose(null)}>
-      <form className="modal" role="dialog" aria-modal="true" onSubmit={submit}>
+      <form className={`modal${spec.wide ? ' wide' : ''}`} role="dialog" aria-modal="true" onSubmit={submit}>
         <h2>{spec.title}</h2>
         <div className="body">{spec.body}</div>
         {spec.input && (

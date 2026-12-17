@@ -10,7 +10,8 @@ const fmtClock = (sec) => {
   const mm = String(Math.floor((t % 3600) / 60)).padStart(h ? 2 : 1, '0');
   return `${h ? `${h}:` : ''}${mm}:${String(t % 60).padStart(2, '0')}`;
 };
-import { JOB_LABEL, RESUMABLE, isActive, sceneState } from './shared.js';
+import SceneTrack from './SceneTrack.jsx';
+import { JOB_LABEL, RESUMABLE, isActive, jobPhases, overallProgress, sceneState } from './shared.js';
 
 function useNow(active) {
   const [now, setNow] = React.useState(() => Date.now() / 1000);
@@ -57,7 +58,61 @@ function FloatingJob({ job, pct, label, meta, elapsed, onShow, onCancel }) {
   );
 }
 
-export default function JobCard({ job, scenes, onCancel, onResume, onSelectScene, onPreview, previewJob }) {
+const PHASE_LABEL = {
+  edit: 'job.phase.edit', clips: 'job.phase.clips', narration: 'job.phase.narration', join: 'job.phase.join', mix: 'job.phase.mix',
+};
+
+/** The job's steps in order, so it is clear what is done, what runs now and what is left. */
+function Phases({ phases, failed, stopped, clipDetail }) {
+  const t = useT();
+  return (
+    <ol className="job-phases">
+      {phases.map((p, i) => {
+        const state = p.state !== 'current' ? p.state : failed ? 'failed' : stopped ? 'stopped' : 'current';
+        return (
+          <li key={p.id} className={state}>
+            <span className="num">
+              {state === 'done' ? <Icon name="check" size={12} strokeWidth={3} />
+                : state === 'failed' ? <Icon name="alert" size={12} />
+                  : state === 'stopped' ? <Icon name="stop" size={10} />
+                  : state === 'current' ? <Icon name="loader" size={12} className="spin" /> : i + 1}
+            </span>
+            <span className="label">{t(PHASE_LABEL[p.id])}</span>
+            {p.id === 'clips' && clipDetail && <span className="detail mono">{clipDetail}</span>}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Clip counts per state; a count opens the first scene in that state. */
+function ClipCounts({ scenes, onSelectScene }) {
+  const t = useT();
+  const counts = { done: 0, running: 0, failed: 0, stale: 0, pending: 0 };
+  const first = {};
+  scenes.forEach((s, i) => {
+    const st = sceneState(s);
+    counts[st] += 1;
+    if (first[st] == null) first[st] = i;
+  });
+  const items = [
+    ['done', 'sb.stateDone'], ['running', 'sb.stateRunning'], ['failed', 'sb.stateFailed'],
+    ['stale', 'sb.stateStale'], ['pending', 'sb.statePending'],
+  ].filter(([k]) => counts[k] > 0 || k === 'done');
+  return (
+    <div className="clip-counts">
+      {items.map(([k, label]) => (
+        <button key={k} type="button" className={`clip-count ${k}`} disabled={first[k] == null}
+          onClick={() => first[k] != null && onSelectScene?.(first[k])} title={t(label)}>
+          <i /> <b>{counts[k]}</b> <span>{t(label)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export default function JobCard({ job, scenes, song = false, onCancel, onResume, onSelectScene, onPreview, previewJob }) {
   const t = useT();
   const cardRef = React.useRef(null);
   const active = isActive(job);
@@ -70,20 +125,25 @@ export default function JobCard({ job, scenes, onCancel, onResume, onSelectScene
     seen.current = { id: job.id, t: Date.now() / 1000, p: job.progress || 0 };
   }
   if (!job) return null;
-  const pct = job.progress || 0;
+  const done = scenes.filter((s) => sceneState(s) === 'done').length;
+  const running = scenes.filter((s) => sceneState(s) === 'running').length;
+  const pct = overallProgress(job, done, scenes.length);
   const elapsed = Math.max(0, now - job.created_at);
   const base = seen.current?.id === job.id ? seen.current : null;
-  const rate = base && now - base.t > 30 && pct - base.p > 0.01 ? (pct - base.p) / (now - base.t) : 0;
-  const done = scenes.filter((s) => sceneState(s) === 'done').length;
+  const raw = job.progress || 0;
+  const rate = base && now - base.t > 30 && raw - base.p > 0.01 ? (raw - base.p) / (now - base.t) : 0;
   // Clip-based estimate (average generation time of finished clips) beats the
   // progress-rate estimate while clips are still being generated.
   const timed = scenes.filter((s) => sceneState(s) === 'done' && s.clip_gen_seconds != null);
   const avgClip = timed.length ? timed.reduce((t, s) => t + s.clip_gen_seconds, 0) / timed.length : 0;
   const clipEta = avgClip && ['render', 'edit', 'regenerate'].includes(job.kind) && done < scenes.length
     ? (scenes.length - done) * avgClip : null;
-  const eta = active && job.status === 'running' ? (clipEta || (rate ? (1 - pct) / rate : null)) : null;
+  const eta = active && job.status === 'running' ? (clipEta || (rate ? (1 - raw) / rate : null)) : null;
   const failed = job.status === 'failed';
   const showDots = scenes.length > 0 && ['render', 'edit', 'regenerate'].includes(job.kind);
+  const phases = jobPhases(job, { song });
+  const clipDetail = showDots ? `${done}/${scenes.length}` : null;
+  const startedAt = new Date(job.created_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   const floatMeta = [
     job.status === 'queued' ? (job.queue_ahead ? t('job.queuedAhead', { n: job.queue_ahead }) : t('job.queued')) : null,
@@ -111,25 +171,32 @@ export default function JobCard({ job, scenes, onCancel, onResume, onSelectScene
             <StatusBadge status={job.status} />
           </div>
           <div className="job-meta">
-            {showDots && <span>{t('job.clipCount', { done, total: scenes.length })}</span>}
-            {active && <span><Icon name="clock" size={12} /> {fmtDuration(elapsed, t)}</span>}
+            {showDots && <span><Icon name="film" size={12} /> {t('job.clipCount', { done, total: scenes.length })}</span>}
+            {running > 1 && active && <span>{t('job.parallel', { n: running })}</span>}
+            {active && <span title={t('job.startedAt', { time: startedAt })}><Icon name="clock" size={12} /> {fmtDuration(elapsed, t)}</span>}
             {eta && <span>{t('job.etaLeft', { dur: fmtDuration(eta, t) })}</span>}
           </div>
         </div>
       </div>
-      {active && <div className="progress striped" style={{ margin: '14px 0 10px' }}><div style={{ width: `${Math.max(2, pct * 100)}%` }} /></div>}
-      <div className="job-msg" style={{ marginTop: active ? 0 : 12, color: failed ? 'var(--text)' : undefined }}>
-        {job.status === 'queued' && job.queue_ahead
-          ? t('job.queuedMsg', { n: job.queue_ahead })
-          : job.message || (active ? t('job.starting') : '')}
+      {active && <div className="progress striped" style={{ margin: '14px 0 12px' }}><div style={{ width: `${Math.max(2, pct * 100)}%` }} /></div>}
+      {phases.length > 1 && (
+        <div style={{ marginTop: active ? 0 : 14 }}>
+          <Phases phases={phases} failed={failed} stopped={!active} clipDetail={clipDetail} />
+        </div>
+      )}
+      <div className={`job-now${failed ? ' failed' : ''}`} style={{ marginTop: active || phases.length > 1 ? 0 : 12 }}>
+        <span className="job-now-label">{t(failed ? 'job.stoppedAt' : active ? 'job.now' : 'job.lastStep')}</span>
+        <span className="job-msg" title={job.message || undefined}>
+          {job.status === 'queued' && job.queue_ahead
+            ? t('job.queuedMsg', { n: job.queue_ahead })
+            : job.message || (active ? t('job.starting') : '—')}
+        </span>
       </div>
       {showDots && (active || failed) && (
-        <div className="scene-dots" style={{ marginTop: 12 }}>
-          {scenes.map((s, i) => (
-            <span key={s.id || i} className={sceneState(s)} title={t('sb.sceneN', { n: i + 1 })} style={{ cursor: 'pointer' }}
-              onClick={() => onSelectScene?.(i)} />
-          ))}
-        </div>
+        <>
+          <ClipCounts scenes={scenes} onSelectScene={onSelectScene} />
+          <SceneTrack scenes={scenes} compact onPick={(i) => onSelectScene?.(i)} />
+        </>
       )}
       <div className="row" style={{ marginTop: 14 }}>
         {active && onPreview && ['render', 'edit', 'regenerate'].includes(job.kind) && (
@@ -141,7 +208,7 @@ export default function JobCard({ job, scenes, onCancel, onResume, onSelectScene
           </Button>
         )}
         {active && <Button className="danger sm" icon="stop" onClick={onCancel}>{t('job.cancel')}</Button>}
-        {!active && RESUMABLE.includes(job.kind) && ['failed', 'canceled'].includes(job.status) && (
+        {!active && onResume && RESUMABLE.includes(job.kind) && ['failed', 'canceled'].includes(job.status) && (
           <>
             <Button className="primary" icon="play" onClick={onResume}>{t('job.resume')}</Button>
             <span className="faint small">{t('job.resumeHint')}</span>

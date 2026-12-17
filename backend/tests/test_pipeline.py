@@ -828,6 +828,113 @@ def test_chain_gains_carry_along_a_chain_and_reset_on_a_new_shot():
     assert gains[4][0] == pytest.approx(0.85)
 
 
+def test_match_image_colour_restores_drifted_frame_and_falls_back_on_bad_bytes():
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def make_png(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    rng = np.random.default_rng(7)
+    base = np.zeros((72, 128, 3), dtype=np.float32)
+    base[:, :, 0] = np.clip(170 + rng.normal(0, 22, (72, 128)), 0, 255)
+    base[:, :, 1] = np.clip(136 + rng.normal(0, 22, (72, 128)), 0, 255)
+    base[:, :, 2] = np.clip(98 + rng.normal(0, 22, (72, 128)), 0, 255)
+    drifted = base.copy()
+    drifted[:, :, 0] = np.clip(drifted[:, :, 0] - 32, 0, 255)
+    drifted[:, :, 1] = np.clip(drifted[:, :, 1] + 5, 0, 255)
+    drifted[:, :, 2] = np.clip(drifted[:, :, 2] + 8, 0, 255)
+
+    ref_png = make_png(base)
+    drifted_png = make_png(drifted)
+    matched_png = media.match_image_colour(drifted_png, ref_png)
+    matched = np.asarray(Image.open(io.BytesIO(matched_png)).convert("RGB"), dtype=np.float32)
+    for c in range(3):
+        assert abs(matched[:, :, c].mean() - base[:, :, c].mean()) < 4.0
+    assert media.match_image_colour(b"not-a-png", ref_png) == b"not-a-png"
+
+
+def test_image_framing_drift_catches_zoom_crop_and_allows_centre_edit():
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def make_png(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    img = np.full((180, 320, 3), 180, dtype=np.uint8)
+    img[:30, :, :] = 40      # dark ceiling / upper wall border
+    img[:, :40, :] = 60      # left window frame
+    img[:, -40:, :] = 230    # right bright wall
+    img[110:170, 80:240, :] = 120  # wooden tabletop in interior so zoomed crop has texture
+    same_framing = img.copy()
+    same_framing[80:120, 140:180, :] = [210, 30, 30]  # red object placed on centre table
+    zoomed = img[35:155, 50:270, :]                   # cropped / zoomed-in edit
+    zoomed = np.asarray(Image.fromarray(zoomed).resize((320, 180), Image.Resampling.BILINEAR))
+
+    assert media.image_framing_drift(make_png(img), make_png(same_framing)) < media.KEYFRAME_FRAMING_BREAK
+    assert media.image_framing_drift(make_png(img), make_png(zoomed)) > media.KEYFRAME_FRAMING_BREAK
+
+
+def test_image_size_matches_aspect_ratios():
+    from app.engine import _image_size
+    assert _image_size(1280, 720) == "1792x1024"
+    assert _image_size(720, 1280) == "1024x1792"
+    assert _image_size(1024, 1024) == "1024x1024"
+
+
+def test_moves_objects_catches_split_placement_without_from_basket():
+    split_place = (
+        "Elevated high-angle shot. START: Exactly one large red apple sits on the tabletop. "
+        "ACTION: Ibu Sari moves her right hand over the tabletop, places one plain bright-blue ball "
+        "directly to the screen-left of the apple, and withdraws her hand. "
+        "END: Exactly two objects sit still on the tabletop."
+    )
+    static_nod = (
+        "Elevated high-angle shot. START: Exactly two objects sit still on the tabletop. "
+        "ACTION: Ibu Sari smiles and nods warmly to the beat while the children sing along. "
+        "END: Exactly two objects sit still on the tabletop."
+    )
+    assert planner.moves_objects(split_place) is True
+    assert planner.moves_objects(static_nod) is False
+
+
+def test_resolve_export_and_reframe_start_prompt():
+    from app.pipeline import presets
+    assert (presets.resolve_export("youtube", 720, 0)["width"],
+            presets.resolve_export("youtube", 720, 0)["height"]) == (1280, 720)
+    assert (presets.resolve_export("youtube", 720, 1080)["width"],
+            presets.resolve_export("youtube", 720, 1080)["height"]) == (1920, 1080)
+    assert (presets.resolve_export("youtube", 720, 1440)["width"],
+            presets.resolve_export("youtube", 720, 1440)["height"]) == (2560, 1440)
+    assert (presets.resolve_export("youtube", 720, 2160)["width"],
+            presets.resolve_export("youtube", 720, 2160)["height"]) == (3840, 2160)
+    p_same = planner.reframe_start_prompt({"bible_style": "3D"}, "Wide front shot. START: 4 objects on table.",
+                                          "Classroom", same_angle=True)
+    p_diff = planner.reframe_start_prompt({"bible_style": "3D"}, "High-angle shot. START: Bare table.",
+                                          "Classroom", same_angle=False)
+    assert "do NOT add, remove, or duplicate any person" in p_same
+    assert "Reframe this EXACT scene" in p_diff
+
+
+@needs_ffmpeg
+def test_compose_final_enhances_and_upscales_to_target_resolution(tmp_path):
+    import subprocess
+    clip = _colour_clip(tmp_path / "src.mp4", [("0xaa8866", 2.0)])
+    nar = tmp_path / "nar.wav"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=2", "-ar", "48000", "-ac", "1", str(nar)],
+                   check=True, stdin=subprocess.DEVNULL)
+    out = media.compose_final(clip, nar, tmp_path / "out.mp4", total_seconds=2.0,
+                              preset="ultrafast", out_size=(320, 180), enhance=True)
+    assert media.image_size(out) == (320, 180)
+
+
 def test_trimmed_end_cuts_a_still_tail_within_the_slowdown_limit():
     from app.engine import trimmed_end
     assert trimmed_end(10.08, 8.9, 10.0) == 8.9
@@ -899,6 +1006,33 @@ def test_counting_step_gets_a_checked_end_keyframe_and_the_first_shot_a_start_ke
     assert [v[4] for v in videos] == [True, True]  # both clips start on an image
     assert fake_client.last_frames[0] is None and fake_client.last_frames[1][:8] == b"\x89PNG\r\n\x1a\n"
     assert planner.ENDING_SHOT in videos[1][1] and planner.ENDING_SHOT not in videos[0][1]
+
+
+@needs_ffmpeg
+def test_closing_static_celebration_cut_skips_image_model_start_keyframe(app, client, fake_client, monkeypatch):
+    # Seen live (Project 23, scene 8): a late wide celebration cut (continues=False,
+    # no objects moved) calling the image model introduced a stark contrast jump.
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    board = _bible_board(False, False)
+    board["scenes"][0]["visual_prompt"] = _COUNT_STEP
+    board["scenes"][1]["visual_prompt"] = (
+        "Front wide celebration shot; day. START: Exactly two large red apples rest on the table. "
+        "ACTION: Rani and the children clap happily without touching the apples. "
+        "END: Exactly two large red apples rest on the table."
+    )
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    two = '{"count":2,"visible":{"basket":true}}'
+    _answers(fake_client, monkeypatch, '{"count":1,"visible":{"basket":true}}', two, two, two)
+    project = _setup(client, continuity=True)
+    client.patch(f"/api/profiles/{project['profile_id']}", json={"image_model": "gpt-image-2"})
+    client.post(f"/api/projects/{project['id']}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    _rendered(client, app, project["id"])
+    # Scene 0 (counting step) uses generate + edit; Scene 1 (static celebration cut) skips generate_image.
+    assert [c[1] for c in fake_client.calls if c[0] == "image"] == ["generate", "edit"]
+    videos = _videos(fake_client)
+    assert [v[4] for v in videos] == [True, False]
 
 
 @needs_ffmpeg
@@ -1199,14 +1333,14 @@ def test_a_shot_placing_several_starts_on_the_previous_clip_and_gets_no_drawn_en
 
 
 @needs_ffmpeg
-def test_a_row_still_wrong_after_ten_takes_stops_the_render_before_the_next_shot(app, client, fake_client, monkeypatch):
+def test_a_row_still_wrong_after_max_takes_stops_the_render_before_the_next_shot(app, client, fake_client, monkeypatch):
     monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
     board = _bible_board(False, True)
     board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
     board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
     monkeypatch.setattr(fake_client, "storyboard", board)
-    assert app_engine.MAX_TAKES == 10
-    _answers(fake_client, monkeypatch, *['{"count":3}'] * 10)
+    assert app_engine.MAX_TAKES == 4
+    _answers(fake_client, monkeypatch, *['{"count":3}'] * app_engine.MAX_TAKES)
     pid = _setup(client, continuity=True)["id"]
     client.post(f"/api/projects/{pid}/plan")
     _run_jobs(app)
@@ -1214,8 +1348,9 @@ def test_a_row_still_wrong_after_ten_takes_stops_the_render_before_the_next_shot
     client.post(f"/api/projects/{pid}/render", json={"confirm": True})
     _run_jobs(app)
     detail = client.get(f"/api/projects/{pid}").json()
-    assert detail["jobs"][0]["status"] == "failed" and "jumlah masih salah setelah 10 take" in detail["jobs"][0]["message"]
-    assert len(_videos(fake_client)) == 10  # never more than ten, and the next shot is never billed
+    assert detail["jobs"][0]["status"] == "failed"
+    assert f"jumlah masih salah setelah {app_engine.MAX_TAKES} take" in detail["jobs"][0]["message"]
+    assert len(_videos(fake_client)) == app_engine.MAX_TAKES  # never more than MAX_TAKES, next shot never billed
     first, second = detail["scenes"]
     assert first["clip_status"] == "done" and "apples 3, seharusnya 2" in first["clip_error"]
     assert second["clip_status"] != "done"
@@ -1241,6 +1376,43 @@ def test_what_the_basket_holds_wrong_is_retaken_until_it_is_right(app, client, f
     assert len(_videos(fake_client)) == 2
     assert scene["clip_file"].endswith("_retake.mp4") and not scene["clip_error"]
     assert "4 apples in basket instead of 3" in _videos(fake_client)[1][1]
+
+
+@needs_ffmpeg
+def test_container_only_mismatch_is_capped_at_one_retake(app, client, fake_client, monkeypatch):
+    board = _bible_board(False)
+    board["scenes"][0]["visual_prompt"] = (
+        "Table. START: bare table; exactly ten large red balls in a low open woven basket beside the table. "
+        "ACTION: smiles and gestures toward the basket without touching the balls. "
+        "END: bare table; exactly ten large red balls remain in the low open woven basket beside the table."
+    )
+    monkeypatch.setattr(fake_client, "storyboard", board)
+    _answers(fake_client, monkeypatch, *['{"visible":{"basket":true},"held":{"basket":7}}'] * app_engine.MAX_TAKES)
+    pid = _setup(client, continuity=True)["id"]
+    client.post(f"/api/projects/{pid}/plan")
+    _run_jobs(app)
+    fake_client.calls = []
+    scene = _rendered(client, app, pid)["scenes"][0]
+    assert len(_videos(fake_client)) == app_engine.NON_BLOCKING_MAX_TAKES
+    assert scene["clip_status"] == "done" and "balls in basket 7, seharusnya 10" in scene["clip_error"]
+
+
+@needs_ffmpeg
+def test_keyframe_stops_early_after_consecutive_provider_timeouts(app, client, fake_client, monkeypatch):
+    monkeypatch.setattr(media, "seam_gap", lambda prev, nxt: 0.0)
+    one, two = '{"count":1,"visible":{"basket":true}}', '{"count":2,"visible":{"basket":true}}'
+    pid = _keyframe_project(app, client, fake_client, monkeypatch, one, two)
+
+    def fail_image(self, *args, **kwargs):
+        fake_client.calls.append(("image", "fail"))
+        raise ProviderError("timeout", status=524, retryable=True)
+
+    monkeypatch.setattr(fake_client, "generate_image", fail_image)
+    monkeypatch.setattr(fake_client, "edit_image", fail_image)
+    fake_client.calls = []
+    _rendered(client, app, pid)
+    # 2 consecutive 524s for start keyframe + 2 consecutive 524s for end keyframe (never 10 each)
+    assert len([c for c in fake_client.calls if c[0] == "image"]) == app_engine.KEYFRAME_PROVIDER_FAILS * 2
 
 
 @needs_ffmpeg
@@ -1529,6 +1701,33 @@ def test_rebuild_with_a_new_song_in_auto_mode_makes_the_song_too(app, client, fa
     assert [j["kind"] for j in detail["jobs"]][:2] == ["plan", "music"]
 
 
+@needs_ffmpeg
+def test_plan_in_auto_song_mode_builds_song_and_storyboard(app, client, fake_client):
+    pid = _auto_song_project(client)
+    res = client.post(f"/api/projects/{pid}/plan").json()
+    assert res["kind"] == "music" and res["music_started"] is True
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["options"]["music_file"] == "music.mp3"
+    assert "Kucing kecil terbang tinggi" in detail["options"]["lyrics"]
+    assert detail["scenes"]
+    assert [j["kind"] for j in detail["jobs"]][:2] == ["plan", "music"]
+
+
+@needs_ffmpeg
+def test_plan_in_auto_instrumental_mode_builds_storyboard_and_backsound(app, client, fake_client):
+    pid = _auto_song_project(client, music_style="instrumental")
+    res = client.post(f"/api/projects/{pid}/plan").json()
+    assert res["kind"] == "plan"
+    _run_jobs(app)
+    detail = client.get(f"/api/projects/{pid}").json()
+    assert detail["scenes"]
+    assert detail["options"]["music_file"] == "music.mp3"
+    assert [j["kind"] for j in detail["jobs"]][:2] == ["music", "plan"]
+    music = [c for c in fake_client.calls if c[0] == "music"]
+    assert len(music) == 1 and music[0][1] == "lyria-3.5" and music[0][4] is True
+
+
 # ── deleting a project ─────────────────────────────────────────────────
 @needs_ffmpeg
 def test_deleting_a_project_removes_everything(app, client, fake_client, settings):
@@ -1687,8 +1886,8 @@ def test_retakes_stop_as_soon_as_a_take_ends_right(app, client, fake_client, mon
     board["scenes"][0]["visual_prompt"] = _RIG_SHOTS[1]
     board["scenes"][1]["visual_prompt"] = _RIG_SHOTS[2]
     monkeypatch.setattr(fake_client, "storyboard", board)
-    # four wrong takes, the fifth ends right, then the next shot ends right at once
-    _answers(fake_client, monkeypatch, *['{"count":3}'] * 4, '{"count":2}', '{"count":3}')
+    # two wrong takes, the third ends right (before MAX_TAKES = 4), then the next shot ends right at once
+    _answers(fake_client, monkeypatch, *['{"count":3}'] * 2, '{"count":2}', '{"count":3}')
     pid = _setup(client, continuity=True)["id"]
     client.post(f"/api/projects/{pid}/plan")
     _run_jobs(app)
@@ -1697,9 +1896,9 @@ def test_retakes_stop_as_soon_as_a_take_ends_right(app, client, fake_client, mon
     _run_jobs(app)
     detail = client.get(f"/api/projects/{pid}").json()
     assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
-    assert len(_videos(fake_client)) == 6  # five takes of scene 1, one of scene 2
+    assert len(_videos(fake_client)) == 4  # three takes of scene 1, one of scene 2
     first = detail["scenes"][0]
-    assert first["clip_file"].endswith("_retake4.mp4") and first["clip_attempts"] == 5 and not first["clip_error"]
+    assert first["clip_file"].endswith("_retake2.mp4") and first["clip_attempts"] == 3 and not first["clip_error"]
 
 
 @needs_ffmpeg
@@ -1739,8 +1938,8 @@ def test_a_song_timed_counting_shot_uses_the_compact_prompt_and_the_next_one_sta
     assert len(prompts) == 3, prompts
     assert "Timeline of this clip" in prompts[0] or "Shot:" in prompts[0]  # the first shot is no counting step
     assert prompts[1].startswith("3D. One continuous") and '"Dua" at second' in prompts[1]
-    assert "kneels beside Dita and puts an arm around Dita's shoulders" in prompts[1] and "Shot:" not in prompts[1]
-    assert "Rani kneels behind the table beside Dita" in prompts[2] and "lets go, stands up" in prompts[2]
+    assert "clasps both hands together at waist height" in prompts[1] and "kneels beside" not in prompts[1] and "Shot:" not in prompts[1]
+    assert "The first frame shows: exactly 2 large red apples" in prompts[2] and "lets go, stands up" not in prompts[2]
     clips = settings.projects_dir / str(pid) / "clips"
     sent = json.loads((clips / "scene_1_v1.mp4.json").read_text())
     assert sent["compact"] and sent["prompt"] == prompts[1]
@@ -1804,3 +2003,19 @@ def test_a_provider_failure_on_a_retake_is_asked_again_not_the_end_of_retakes(ap
     detail = client.get(f"/api/projects/{pid}").json()
     assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
     assert detail["scenes"][0]["clip_file"].endswith("_retake.mp4") and not detail["scenes"][0]["clip_error"]
+
+
+@needs_ffmpeg
+def test_a_still_image_saved_as_a_clip_is_not_a_video(tmp_path):
+    # seen live (project 24): the router sent a WebP still for three clips; it froze the final video
+    import subprocess
+    still = tmp_path / "scene_8_v1.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x36", "-frames:v", "1",
+                    "-f", "webp", str(still)], check=True)
+    assert media.duration(still) == 0.0  # what let it through before
+    with pytest.raises(media.MediaError, match="bukan video"):
+        media.video_seconds(still)
+    clip = tmp_path / "real.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x36:d=2", "-pix_fmt", "yuv420p",
+                    str(clip)], check=True)
+    assert media.video_seconds(clip) == pytest.approx(2.0, abs=0.1)

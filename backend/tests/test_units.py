@@ -462,6 +462,46 @@ def test_continuing_shot_starts_in_the_state_the_previous_shot_ends_in():
     assert "START: a bowl." in scenes[2]["visual_prompt"]  # a new location does not inherit anything
 
 
+def test_consecutive_counting_steps_auto_chain_even_when_planner_forgets_continues():
+    from app.pipeline import planner
+    s5 = ("Elevated 50-degree high-angle shot looking down across the tabletop; day. "
+          "START: Exactly six red balls rest on the tabletop. "
+          "ACTION: Bu Sari takes one red ball from the basket and places it, then takes an eighth red ball and places it. "
+          "END: Exactly eight red balls rest on the tabletop.")
+    s6 = ("Elevated 50-degree high-angle shot looking down across the tabletop; day. "
+          "START: Exactly eight red balls rest on the tabletop. "
+          "ACTION: Bu Sari takes one red ball from the basket and places it, then takes a tenth red ball and places it. "
+          "END: Exactly ten red balls rest in two rows of five on the tabletop.")
+    s7 = ("Front wide celebration shot, eye-level camera locked off; day. "
+          "START: Exactly ten red balls rest in two rows of five on the table. "
+          "ACTION: Bu Sari and the children cheer happily. "
+          "END: Exactly ten red balls rest in two rows of five on the table.")
+    scenes = [
+        {"location": "Bright Classroom", "visual_prompt": s5, "continues": True},
+        {"location": "Bright Classroom", "visual_prompt": s6, "continues": False},
+        {"location": "Bright Classroom", "visual_prompt": s7, "continues": False},
+    ]
+    planner.chain_counting_shots(scenes)
+    assert scenes[1]["continues"] is True
+    assert scenes[2]["continues"] is False
+
+    # Intentional cut to a different angle or location stays unchained.
+    cut_angle = [
+        {"location": "Bright Classroom", "visual_prompt": s5, "continues": False},
+        {"location": "Bright Classroom", "visual_prompt": s6.replace("Elevated 50-degree high-angle shot", "Close-up shot"),
+         "continues": False},
+    ]
+    planner.chain_counting_shots(cut_angle)
+    assert cut_angle[1]["continues"] is False
+
+    cut_loc = [
+        {"location": "Bright Classroom", "visual_prompt": s5, "continues": False},
+        {"location": "Playground", "visual_prompt": s6, "continues": False},
+    ]
+    planner.chain_counting_shots(cut_loc)
+    assert cut_loc[1]["continues"] is False
+
+
 def test_place_objects_are_taken_from_stays_in_every_later_shot():
     from app.pipeline import planner
     # Project 11: the basket was only named in ACTION, vanished mid clip and was missing from the next seed frame.
@@ -611,6 +651,8 @@ def test_prompt_limit_follows_the_video_model():
     assert planner.prompt_limit("seedance-2.0-fast") == 4000
     assert planner.prompt_limit("dreamina/seedance-2.5") == 15000
     assert planner.prompt_limit("muse/muse-web-video") == 20000
+    assert planner.prompt_limit("gemini-web/flow-omni-1.2-flash") == 8000
+    assert planner.prompt_limit("flow-veo-3.1-lite") == 8000
     assert planner.prompt_limit("veo-3") is None and planner.prompt_limit("") is None
 
 
@@ -893,6 +935,29 @@ def test_a_shot_starting_on_a_bare_table_counts_its_placings():
             "basket, places it at the left end. Then she takes one apple from the basket, places it right of the "
             "first. END: exactly two large red apples in a row on the table; a deep basket on a stool.")
     assert planner.row_counts(shot) == (0, 2, "apples")
+    reaches = (
+        "Table. START: ten large bright-red balls resting still in the low open woven basket on the low stool. "
+        "ACTION: At two seconds, Ibu Sari reaches into the low open woven basket on the low stool, takes one large "
+        "bright-red ball, and sets it gently directly in front of her on the table; at five seconds, she takes a "
+        "second large bright-red ball from the basket and sets it left of the first; at eight seconds, she takes a "
+        "third large bright-red ball from the basket and sets it left of the second. "
+        "END: Exactly three large bright-red balls rest still in a row on the table; exactly seven large bright-red "
+        "balls remain inside the basket."
+    )
+    assert planner.row_counts(reaches) == (0, 3, "balls")
+    assert planner.moves_objects(reaches) is True
+    compact = planner.counting_clip_prompt(
+        {"bible_style": "3D kids look", "bible_character": "Ibu Sari: teacher. Bima: boy. Citra: girl."},
+        reaches, placings=[1.5, 4.5, 7.5], sung_numbers=["Satu", "Dua", "Tiga"],
+    )
+    assert compact is not None and "Ibu Sari takes ONE ball from the basket" in compact
+    # "reaches into the basket and takes ... from the basket" in the same placing must count as one, not two
+    once = (
+        "Table. START: the tabletop is bare. "
+        "ACTION: Ibu Sari reaches smoothly into the basket and takes one ball from the basket and sets it on the table. "
+        "END: Exactly one large red ball rests still on the table."
+    )
+    assert planner.row_counts(once) == (0, 1, "balls")
     assert planner.lyric_parts("[0:00] satu apel\n[0:03] dua apel\n[0:06] tiga apel\n[0:09] ", 10, 12) == [
         (0.0, 10.0, "satu apel dua apel tiga apel")]
     lead = planner.lyric_parts("[0:01] satu apel\n[0:04] dua apel\n[0:07] tiga apel", 10, 12)
@@ -907,7 +972,7 @@ def test_the_basket_count_goes_down_as_the_row_grows():
     end = planner.end_checks(shot)
     assert end["count"] == 3 and end["held"] == {"basket": 2}
     assert planner.row_counts(shot) == (2, 3, "apples")
-    assert "NEVER how many" not in planner._SYSTEM and "goes down by one" in planner._OBJECTS
+    assert "opaque container" in planner._OBJECTS and "hidden below the rim" in planner._OBJECTS
 
 
 def test_trimming_for_a_prompt_limit_never_drops_the_shape_and_colour_rule():
@@ -1333,6 +1398,15 @@ def test_retake_note_spells_out_where_the_take_went_wrong_and_keeps_the_shot():
     again = planner.retake_note(["balls 3, seharusnya 2"], _P19_SHOT, earlier=[["balls 4, seharusnya 2"]])
     assert "Earlier takes: 4 balls instead of 2." in again
     assert planner.retake_note([], _P19_SHOT) is None and planner.retake_note(["apa ini"], _P19_SHOT) is None
+    still_basket = (
+        "Table. START: bare table; exactly ten large red balls in a low open woven basket on a low stool. "
+        "ACTION: Ibu Sari smiles and gestures toward the basket without touching the balls. "
+        "END: bare table; exactly ten large red balls remain in the low open woven basket on the low stool."
+    )
+    still_note = planner.retake_note(["balls in basket 7, seharusnya 10"], still_basket)
+    assert "7 balls instead of 10" in still_note and "7 objects" not in still_note
+    assert "per placing" not in still_note and "placed one at a time" not in still_note
+    assert "nothing is removed or added" in still_note
     assert planner.findings_of("Frame terakhir: balls 5, seharusnya 4, basket tidak terlihat · Tengah clip: "
                                "detik 6.0: balls 7, seharusnya 9") == \
         ["balls 5, seharusnya 4", "basket tidak terlihat", "detik 6.0: balls 7, seharusnya 9"]
@@ -1394,7 +1468,7 @@ def test_compact_counting_prompt_times_each_placing_and_ends_in_a_hug():
     assert "Bu Rani takes ONE ball from the basket and sets it on the table directly to the left of the second " \
            "as \"Tiga\" is sung (three on the table, seven left in the basket)." in text
     assert "(four on the table, six left in the basket)." in text
-    assert "kneels between Dita and Bimo and puts one arm around each child" in text
+    assert "kneels between" not in text and "clasps both hands together at waist height" in text
     assert "The clip ends with exactly FOUR large red balls on the table and exactly SIX in the basket." in text
     assert "one at a time with only one ball in hand, so the basket visibly holds one ball fewer" in text
     assert "The basket stays on the low stool touching the right end of the table, fully in view" in text
@@ -1462,3 +1536,122 @@ def test_clips_longer_than_their_slot_are_cut_so_the_picture_keeps_up_with_the_s
         assert cut - line <= FLEX_MAX_LAG and cut - line <= FLEX_DRIFT + 0.01
     assert plan[-1]["length"] > 12  # the closing scene keeps its own length
     assert abs(sum(p["length"] for p in plan) - sum(slots)) < 0.01
+
+
+def test_end_checks_comma_separated_remaining_and_empty_basket():
+    # seen live (project 22): "exactly two ... on the table, and eight ... remain in the ... basket"
+    # matched "two" for the basket, and ", and the ... basket ... is empty" matched "lowered"
+    shot = (
+        "Room. START: Ibu Guru stands behind the right half with hands lowered at the table edge, "
+        "exactly two large red balls sit in a neat row on the table, and eight large red balls remain "
+        "in the low open solid woven basket on the low stool touching the right end of the table. "
+        "ACTION: Ibu Guru takes one large red ball from the basket and puts it on the table. "
+        "END: Ibu Guru stands behind the right half with hands lowered at the table edge, "
+        "exactly four large red balls sit in a neat row on the table, and six large red balls remain "
+        "in the low open solid woven basket on the low stool touching the right end of the table."
+    )
+    assert planner.start_checks(shot)["held"] == {"basket": 8}
+    end = planner.end_checks(shot)
+    assert end["count"] == 4 and end["held"] == {"basket": 6}
+
+    empty_shot = (
+        "Room. START: Ibu Guru kneels behind the table, exactly eight large red balls sit on the table, "
+        "and two large red balls remain in the low open solid woven basket on the low stool touching the right end of the table. "
+        "ACTION: Ibu Guru takes the last ball from the basket and puts it on the table. "
+        "END: Ibu Guru stands behind the right half with hands lowered at the table edge, "
+        "exactly ten large red balls sit in one long neat row on the table, and the low open solid woven basket "
+        "on the low stool touching the right end of the table is empty."
+    )
+    end_empty = planner.end_checks(empty_shot)
+    assert end_empty["count"] == 10 and end_empty["held"] == {"basket": 0}
+
+
+def test_compact_prompt_stands_up_instead_of_hugging_when_starting_kneeling_or_underplacing():
+    options = {"bible_style": "3D kids look", "bible_character": "Ibu Guru: teacher. Budi: boy. Sari: girl."}
+    kneeling_shot = (
+        "Room. START: Ibu Guru kneels behind the table smiling, Budi and Sari stand behind the left side, "
+        "exactly six large red balls sit in a neat back row on the table, and four large red balls remain in the "
+        "low open woven basket on the low stool touching the right end of the table. "
+        "ACTION: On Tujuh, Ibu Guru takes one large red ball from the basket and places it in front of the back row. "
+        "On Delapan, she takes one large red ball from the basket and places it to the left of the seventh ball. "
+        "END: Ibu Guru stands behind the right half smiling, exactly eight large red balls sit on the table, "
+        "and two large red balls remain in the low open woven basket on the low stool touching the right end of the table."
+    )
+    text = planner.counting_clip_prompt(options, kneeling_shot, placings=[1.5, 4.5], sung_numbers=["Tujuh", "Delapan"])
+    assert "In the first second Ibu Guru stands up and steps to the right side of the table next to the basket." in text
+    assert "kneels between" not in text and "clasps both hands together" in text
+
+
+def test_opaque_basket_high_angle_pov_and_fixed_flow_clip_and_flex_sync():
+    assert planner.fixed_clip("gemini-web/flow-omni-1.2-flash") is True
+    assert planner.clip_limit("gemini-web/flow-omni-1.2-flash", 10) == 8
+    options = {"bible_style": "3D kids look", "bible_character": "Ibu Guru: teacher. Budi: boy. Sari: girl."}
+    opaque_overhead = (
+        "High-angle 55-degree shot looking down across the broad tabletop. "
+        "START: Two large red balls sit in the back row on the table; a deep solid opaque woven basket sits on a stool beside the right end of the table. "
+        "ACTION: On Tiga, Ibu Guru takes one large red ball from the basket and places it to the left of the second ball. "
+        "END: Exactly three large red balls sit neatly on the table; the deep solid opaque woven basket stays at the right end of the table."
+    )
+    text = planner.counting_clip_prompt(options, opaque_overhead, placings=[2.0], sung_numbers=["Tiga"], seconds=8)
+    assert text is not None
+    assert "deep and opaque so the balls inside stay hidden below its rim" in text
+    assert "hands withdraw cleanly from the table" in text
+    assert "kneels between" not in text
+
+    # flex_plan must not cut an 8 s clip at 5.25 s when its lyric slot is 7.0 s
+    from app.engine import FLEX_DRIFT, flex_plan
+    slots = [7.0, 7.0, 7.0, 10.0, 7.25]
+    fades = [0.2, 0.2, 0.2, 0.2, 0.0]
+    clips = [(8.0, 5.25), (8.0, 7.5), (8.0, 7.0), (8.0, 8.0), (8.0, 7.25)]
+    plan = flex_plan(slots, fades, clips)
+    assert plan is not None
+    assert abs(plan[0]["length"] - 7.0) <= FLEX_DRIFT + 0.01
+
+
+# Seen live (project 24, scenes 17-22): the row count was right while a tiger had turned into a
+# second elephant, so every later shot started from the wrong animals.
+_KIND_SHOT = ("Front wide locked-off shot. START: two figurines. ACTION: Ibu Sari reaches into the basket, takes one "
+              "solid matte-orange tiger figurine and sets it down. END: Ibu Sari stands beside the basket on the low "
+              "stool, and on the tabletop from screen-left to screen-right sit exactly three figurines: one solid "
+              "matte-orange tiger figurine, one solid matte-grey elephant figurine, and one solid matte-pink flamingo "
+              "figurine.")
+
+
+def test_end_checks_name_each_object_of_a_row_of_different_objects():
+    checks = planner.end_checks(_KIND_SHOT)
+    assert checks["count"] == 3 and checks["noun"] == "figurines"
+    assert checks["kinds"] == [("tiger", "orange tiger", 1), ("elephant", "grey elephant", 1),
+                               ("flamingo", "pink flamingo", 1)]
+    question = planner.end_question(checks)
+    assert "tiger (orange tiger)" in question and '"kinds":{"tiger":0,"elephant":0,"flamingo":0}' in question
+
+
+def test_a_row_of_the_same_objects_has_no_kinds():
+    same = "START: a. ACTION: takes one apple from the basket. END: exactly three large red apples lie in a row."
+    assert "kinds" not in (planner.end_checks(same) or {})
+    assert planner.row_kinds(same) is None
+    # names that do not add up to the count are not trusted
+    assert planner.row_kinds("END: exactly three figurines: one tiger figurine and one elephant figurine.") is None
+
+
+def test_an_object_that_turned_into_another_blocks_the_take():
+    checks = planner.end_checks(_KIND_SHOT)
+    found = planner.end_problems(checks, {"count": 3, "visible": {"basket": True},
+                                          "kinds": {"tiger": 0, "elephant": 2, "flamingo": 1}})
+    assert found == ["jenis tiger 0, seharusnya 1", "jenis elephant 2, seharusnya 1"]
+    assert planner.row_wrong(found) and planner.blocking(found) == found
+    assert planner.end_problems(checks, {"count": 3, "kinds": {"tiger": "satu"}}) == []  # no clear answer, no bill
+    note = planner.retake_note(found, _KIND_SHOT)
+    assert "0 tiger instead of 1" in note and "orange tiger figurine turned into another animal" in note
+    error = planner.findings_note(found)
+    assert planner.findings_of(error) == found
+    assert not planner.count_right(error)
+
+
+def test_a_router_job_that_lost_its_upstream_is_tried_again():
+    from app.providers.client import is_connection_failure, is_policy_refusal
+    assert is_connection_failure("Semua provider video gagal: muse → endpoint video tidak ditemukan (3 varian dicoba)")
+    assert is_connection_failure("Semua provider video gagal: muse → endpoint video tidak dapat dihubungi")
+    assert not is_connection_failure("model tidak ditemukan")
+    assert not is_connection_failure("prompt melanggar kebijakan konten")
+    assert not is_policy_refusal("endpoint video tidak ditemukan (3 varian dicoba)")

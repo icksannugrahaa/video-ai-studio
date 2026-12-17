@@ -42,6 +42,10 @@ class Options(BaseModel):
     episodes: int | None = Field(default=None, ge=0, le=planner.SERIES_MAX_EPISODES)
     transition: float | None = Field(default=None, ge=0, le=1.5)
     parallel_clips: bool | None = None
+    auto_post_youtube: bool | None = None
+    export_resolution: int | None = None
+    enhance_video: bool | None = None
+    reference_video: str | None = Field(default=None, max_length=6000)
 
 
 class ProjectBody(BaseModel):
@@ -86,10 +90,21 @@ class EditBody(BaseModel):
 
 class ComposeBody(BaseModel):
     partial: bool = False  # preview.mp4 from the clips that are ready
+    export_resolution: int | None = None
+    enhance_video: bool | None = None
 
 
 class MusicPromptBody(BaseModel):
     hint: str = Field(default="", max_length=500)
+
+
+class PromptReviewBody(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    genre: str = Field(default="auto", max_length=40)
+    preset: str = Field(default="tiktok", max_length=40)
+    target_seconds: int = Field(default=30, ge=5, le=3600)
+    language: str = Field(default="id-ID", max_length=20)
+    profile_id: int | None = None
 
 
 def _project(svc, user: dict, project_id: int) -> dict:
@@ -106,6 +121,8 @@ def _validate(svc, user: dict, data: dict) -> dict:
         raise HTTPException(400, "profil tidak ditemukan")
     if data.get("options") is not None:
         data["options"] = {k: v for k, v in data["options"].items() if v is not None}
+        if "export_resolution" in data["options"] and data["options"]["export_resolution"] not in presets.EXPORT_RESOLUTIONS:
+            raise HTTPException(400, f"resolusi ekspor tidak didukung (pilih {', '.join(str(r) for r in presets.EXPORT_RESOLUTIONS if r)})")
         if "transition" in data["options"]:
             data["options"]["transition_set"] = True  # the genre's default no longer applies
     return data
@@ -158,10 +175,12 @@ def _detail(svc, user: dict, project: dict) -> dict:
         scene.update(prompt_overhead=full - own, prompt_min_overhead=essential - own)
     song_seconds = _song_seconds(root, project)
     profile = svc.repo.profile(user["id"], project["profile_id"]) if project.get("profile_id") else None
+    publish_posts = svc.repo.social_posts_for_project(user["id"], project["id"])
     return {**project, "scenes": scenes, "files": files, "clips_ready": clips_ready, "prompt_limit": limit,
             "song_seconds": song_seconds, "music_model": (profile or {}).get("music_model") or "",
             "song_off_target": song_off_target(song_seconds, int(project["target_seconds"])),
             "active_job": active, "preview_job": svc.repo.latest_preview_job(project["id"]),
+            "publish_posts": publish_posts,
             "stats": _stats(svc, user, project, scenes),
             "jobs": [j for j in svc.repo.jobs_for_project(user["id"], project["id"], limit=8)
                      if j["kind"] != "preview"][:5]}
@@ -234,6 +253,7 @@ def list_presets(svc=Depends(services)):
 def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
     """Projects plus a small summary (thumbnail clip, progress) for the dashboard cards."""
     out = []
+    publish_map = svc.repo.latest_publish_by_project(user["id"])
     for project in svc.repo.projects(user["id"]):
         scenes = svc.repo.scenes(project["id"])
         root = svc.settings.projects_dir / str(project["id"])
@@ -244,6 +264,7 @@ def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
                     "scene_count": len(scenes), "clips_ready": len(ready),
                     "total_seconds": round(sum(float(s["duration"]) for s in scenes), 1),
                     "thumb_clip": ready[0]["clip_file"] if ready and ready[0]["clip_file"] else None,
+                    "publish_summary": publish_map.get(project["id"]),
                     "active_job": {k: active[k] for k in ("id", "kind", "status", "progress", "message")} if active else None})
     return out
 
@@ -252,6 +273,54 @@ def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
 def list_genres():
     """Genre templates (labels live in the UI): whether one can be a series and its default transition."""
     return genres.public_list()
+
+
+def _prompt_client(svc, user: dict, profile_id: int | None):
+    """(client, chat model) of the chosen profile, or the user's first one with a chat model."""
+    profile = None
+    if profile_id is not None:
+        profile = svc.repo.profile(user["id"], profile_id)
+        if not profile:
+            raise HTTPException(400, "profil tidak ditemukan")
+    else:
+        profiles = svc.repo.profiles(user["id"])
+        profile = next((p for p in profiles if p.get("chat_model")), None)
+    if not profile or not profile.get("chat_model"):
+        raise HTTPException(400, "profil provider / model chat belum diatur")
+    client = svc.client_factory(profile["base_url"], svc.box.decrypt(profile["api_key_enc"]))
+    if hasattr(client, "http"):
+        client.chat_timeout = 300  # allow high-reasoning chat models + failover to finish thinking
+    return client, profile
+
+
+@router.post("/projects/enhance-prompt")
+def enhance_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """Expand a short idea into a structured brief (look, camera, timed beats, priorities)."""
+    client, profile = _prompt_client(svc, user, body.profile_id)
+    try:
+        return planner.enhance_prompt(client, profile["chat_model"], prompt=body.prompt, genre=body.genre,
+                                      preset=body.preset, target_seconds=int(body.target_seconds),
+                                      language=body.language)
+    except (ProviderError, planner.PlanError) as exc:
+        raise HTTPException(502, getattr(exc, "message", None) or str(exc)) from exc
+
+
+@router.post("/projects/review-prompt")
+def review_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """Review a video prompt before planning/creating and suggest concrete AI-video fixes."""
+    client, profile = _prompt_client(svc, user, body.profile_id)
+    try:
+        return planner.review_prompt(
+            client,
+            profile["chat_model"],
+            prompt=body.prompt,
+            genre=body.genre,
+            preset=body.preset,
+            target_seconds=int(body.target_seconds),
+            language=body.language,
+        )
+    except (ProviderError, planner.PlanError) as exc:
+        raise HTTPException(502, getattr(exc, "message", None) or str(exc)) from exc
 
 
 @router.post("/projects")
@@ -273,7 +342,7 @@ def create_project(body: ProjectBody, user: dict = Depends(current_user), svc=De
 # Carried from one episode to the next: the series' look, cast, places and the render switches.
 _EPISODE_KEEP = ("continuity", "burn_subtitles", "keep_clip_audio", "music_volume", "voice", "music_mode",
                  "music_style", "bible_character", "bible_world", "bible_style", "bible_locations", "genre",
-                 "episodes", "series_outline", "transition", "transition_set", "parallel_clips")
+                 "episodes", "series_outline", "transition", "transition_set", "parallel_clips", "reference_video")
 
 
 @router.post("/projects/{project_id}/next-episode")
@@ -352,6 +421,17 @@ class PlanBody(BaseModel):
     rewrite_song: bool = False
 
 
+def _music_resume_payload(svc, user: dict, project_id: int, model: str) -> dict:
+    """Reuse an unfinished router music job instead of paying for a second song."""
+    last = next((j for j in svc.repo.jobs_for_project(user["id"], project_id, limit=20) if j["kind"] == "music"), None)
+    if last and last["status"] in ("canceled", "failed"):
+        old = last.get("payload") or {}
+        if old.get("provider_job_id") and not old.get("saved") and not old.get("provider_failed") \
+                and old.get("music_model") == model:
+            return {"provider_job_id": old["provider_job_id"], "music_model": model}
+    return {}
+
+
 @router.post("/projects/{project_id}/plan")
 def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(current_user),
          svc=Depends(services)):
@@ -370,6 +450,15 @@ def plan(project_id: int, body: PlanBody | None = None, user: dict = Depends(cur
         svc.repo.clear_scenes(project_id)
         backups.clear_results(root)
         svc.repo.update_project(user["id"], project_id, {"status": "draft"})
+    if (planner.is_song(project["options"])
+            and project["options"].get("music_mode") == "generate"
+            and not project["options"].get("music_file")):
+        model = _music_model(svc, user, project)
+        if model:
+            # Auto-song: make lyrics + song first; the music job queues storyboard planning next.
+            payload = _music_resume_payload(svc, user, project_id, model)
+            job = _queue(svc, user, project, "music", payload)
+            return {**job, "music_started": True}
     job = _queue(svc, user, project, "plan")
     if project["options"].get("plan_after_song"):  # planned by hand: the upload no longer has to
         svc.repo.update_project(user["id"], project_id, {"options": {"plan_after_song": False}})
@@ -433,13 +522,7 @@ def generate_music(project_id: int, user: dict = Depends(current_user), svc=Depe
     if svc.repo.active_job(project_id):
         raise HTTPException(409, "masih ada job berjalan untuk project ini")
     svc.repo.update_project(user["id"], project_id, {"options": {"music_mode": "generate"}})
-    payload = {}
-    last = next((j for j in svc.repo.jobs_for_project(user["id"], project_id, limit=20) if j["kind"] == "music"), None)
-    if last and last["status"] in ("canceled", "failed"):
-        old = last.get("payload") or {}
-        if old.get("provider_job_id") and not old.get("saved") and not old.get("provider_failed") \
-                and old.get("music_model") == model:
-            payload = {"provider_job_id": old["provider_job_id"], "music_model": model}  # same song, not paid twice
+    payload = _music_resume_payload(svc, user, project_id, model)
     _queue(svc, user, _project(svc, user, project_id), "music", payload)
     return _detail(svc, user, _project(svc, user, project_id))
 
@@ -588,6 +671,15 @@ def compose(project_id: int, body: ComposeBody | None = None, user: dict = Depen
         raise HTTPException(400, "belum ada clip yang jadi")
     if not partial and (not scenes or len(ready) != len(scenes)):
         raise HTTPException(400, "semua clip harus sudah jadi — pakai Lanjutkan render atau preview")
+    opt_updates: dict = {}
+    if body and body.export_resolution is not None:
+        if body.export_resolution not in presets.EXPORT_RESOLUTIONS:
+            raise HTTPException(400, "resolusi ekspor tidak didukung")
+        opt_updates["export_resolution"] = body.export_resolution
+    if body and body.enhance_video is not None:
+        opt_updates["enhance_video"] = body.enhance_video
+    if opt_updates:
+        svc.repo.update_project(user["id"], project_id, {"options": opt_updates})
     return _queue(svc, user, project, "compose", {"partial": partial})
 
 
