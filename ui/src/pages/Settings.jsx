@@ -2,10 +2,12 @@ import React from 'react';
 import { api } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import { Button, CopyButton, Empty, timeAgo, useDialog, useToast } from '../components/kit.jsx';
+import PublishSettingsTab from '../components/settings/PublishSettingsTab.jsx';
+import SystemAdminTab from '../components/settings/SystemAdminTab.jsx';
 import { useT, useI18n } from '../i18n.jsx';
 
 const EMPTY = { name: '', base_url: 'https://ai.sandroid.works', api_key: '', chat_model: '', video_model: '',
-  tts_model: '', image_model: '', vision_model: '', music_model: '', tts_voice: '', clip_seconds: 5 };
+  tts_model: '', image_model: '', vision_model: '', music_model: '', stt_model: '', tts_voice: '', clip_seconds: 5 };
 
 // Clip lengths the video model accepts (mirrors planner.CLIP_RANGES): the render
 // keeps every clip inside them whatever is typed here.
@@ -104,7 +106,6 @@ function ProfileForm({ initial, onSaved, onCancel }) {
     }
   }
 
-  // Editing: fetch right away with the stored key. New profile: once a key is entered.
   React.useEffect(() => { if (initial?.id) loadModels(); }, [initial?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
@@ -152,6 +153,8 @@ function ProfileForm({ initial, onSaved, onCancel }) {
             <ModelSelect icon="music" label={t('common.music')}
               hint={models && !(models.music || []).length ? t('settings.modelMusicNone') : t('settings.modelMusicHint')}
               value={form.music_model} options={models?.music} loading={loadingModels} onChange={set('music_model')} />
+            <ModelSelect icon="captions" label={t('common.stt')} hint={t('settings.modelSttHint')}
+              value={form.stt_model} options={models?.stt} loading={loadingModels} onChange={set('stt_model')} />
           </div>
         </div></div>
 
@@ -179,123 +182,190 @@ function ProfileForm({ initial, onSaved, onCancel }) {
   );
 }
 
-export default function Settings() {
+function parseSettingsParams(route) {
+  const idx = (route || '').indexOf('?');
+  return new URLSearchParams(idx >= 0 ? route.slice(idx + 1) : '');
+}
+
+export default function Settings({ me, route = '/settings' }) {
   const t = useT();
   const { lang } = useI18n();
   const toast = useToast();
   const dialog = useDialog();
+  const isAdmin = me?.role === 'admin';
+
+  const validTabs = isAdmin ? ['providers', 'publish', 'tokens', 'system'] : ['providers', 'publish', 'tokens'];
+  const params = parseSettingsParams(route);
+  const queryTab = params.get('tab');
+  const [tab, setTab] = React.useState(validTabs.includes(queryTab) ? queryTab : 'providers');
+
   const [profiles, setProfiles] = React.useState(null);
   const [editing, setEditing] = React.useState(null);
   const [tokens, setTokens] = React.useState([]);
   const [newToken, setNewToken] = React.useState(null);
 
+  React.useEffect(() => {
+    const p = parseSettingsParams(route);
+    const wanted = p.get('tab');
+    if (wanted && validTabs.includes(wanted)) setTab(wanted);
+    const ytStatus = p.get('youtube');
+    const ytChannel = p.get('channel');
+    const ytErr = p.get('youtube_error');
+    if (ytStatus === 'connected') {
+      toast(t('publish.channelConnected', { name: ytChannel || 'YouTube' }), 'ok');
+      window.location.hash = '#/settings?tab=publish';
+    } else if (ytErr) {
+      toast(ytErr, 'bad');
+      window.location.hash = '#/settings?tab=publish';
+    }
+  }, [route]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const load = React.useCallback(() => Promise.all([api.get('/profiles'), api.get('/auth/tokens')])
-    .then(([p, t]) => { setProfiles(p); setTokens(t); })
+    .then(([p, tok]) => { setProfiles(p); setTokens(tok); })
     .catch((e) => toast(e.message, 'bad')), [toast]);
   React.useEffect(() => { load(); }, [load]);
 
+  function switchTab(next) {
+    setTab(next);
+    window.location.hash = next === 'providers' ? '#/settings' : `#/settings?tab=${next}`;
+  }
+
   async function removeProfile(p) {
-    if (!(await dialog.confirm({ title: t('settings.deleteProfile'), danger: true, confirmLabel: t('action.delete'),
-      body: t('settings.deleteProfileBody', { name: p.name }) }))) return;
+    if (!(await dialog.confirm({
+      title: t('settings.deleteProfile'), danger: true, confirmLabel: t('action.delete'),
+      body: t('settings.deleteProfileBody', { name: p.name }),
+    }))) return;
     api.del(`/profiles/${p.id}`).then(() => { toast(t('settings.profileDeleted'), 'ok'); load(); }).catch((e) => toast(e.message, 'bad'));
   }
 
   async function createToken() {
-    const name = await dialog.prompt({ title: t('settings.newTokenTitle'), body: t('settings.newTokenBody'), defaultValue: 'api', confirmLabel: t('settings.createToken') });
+    const name = await dialog.prompt({
+      title: t('settings.newTokenTitle'), body: t('settings.newTokenBody'),
+      defaultValue: 'api', confirmLabel: t('settings.createToken'),
+    });
     if (!name) return;
     api.post('/auth/tokens', { name: name.trim() }).then((tok) => { setNewToken(tok.token); load(); }).catch((e) => toast(e.message, 'bad'));
   }
 
   async function revoke(tok) {
-    if (!(await dialog.confirm({ title: t('settings.revokeToken'), danger: true, confirmLabel: t('settings.revoke'),
-      body: t('settings.revokeTokenBody', { name: tok.name }) }))) return;
+    if (!(await dialog.confirm({
+      title: t('settings.revokeToken'), danger: true, confirmLabel: t('settings.revoke'),
+      body: t('settings.revokeTokenBody', { name: tok.name }),
+    }))) return;
     api.del(`/auth/tokens/${tok.id}`).then(() => { toast(t('settings.tokenRevoked'), 'ok'); load(); }).catch((e) => toast(e.message, 'bad'));
   }
+
+  const tabs = [
+    ['providers', 'server', t('settings.tabProviders'), profiles?.length ? <span className="count">{profiles.length}</span> : null],
+    ['publish', 'youtube', t('settings.tabPublish'), null],
+    ['tokens', 'key', t('settings.tabTokens'), tokens.length ? <span className="count">{tokens.length}</span> : null],
+    ...(isAdmin ? [['system', 'shield', t('settings.tabSystem'), null]] : []),
+  ];
 
   return (
     <>
       <div className="page-head">
         <div>
           <h1>{t('settings.title')}</h1>
-          <p className="muted">{t('settings.subtitle')}</p>
+          <p className="muted">{t('settings.subtitleUnified')}</p>
         </div>
       </div>
 
-      <div className="card">
-        <div className="card-head">
-          <div><h2>{t('settings.providers')}</h2><div className="sub faint small">{t('settings.providersHint')}</div></div>
-          {!editing && <Button className="primary" icon="plus" onClick={() => setEditing({})}>{t('settings.newProfile')}</Button>}
-        </div>
-        {profiles && !profiles.length && !editing && (
-          <Empty icon="server" title={t('settings.noProfiles')}>
-            {t('settings.noProfilesHint')}
-            <Button className="primary" icon="plus" onClick={() => setEditing({})} style={{ marginTop: 6 }}>{t('settings.addProfile')}</Button>
-          </Empty>
-        )}
+      <div className="tabs settings-tabs" role="tablist">
+        {tabs.map(([id, icon, label, extra]) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id}
+            className={tab === id ? 'active' : ''} onClick={() => switchTab(id)}>
+            <Icon name={icon} size={15} /> {label} {extra}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'providers' && (
         <div className="stack">
-          {(profiles || []).map((p) => (
-            <div key={p.id} className="profile-card">
-              <span className="ico"><Icon name="server" size={20} /></span>
-              <div className="grow stack tight">
-                <strong>{p.name}</strong>
-                <div className="kv">
-                  <span className="ellipsis">{p.base_url}</span>
-                  <span>Chat <b>{p.chat_model || '—'}</b></span>
-                  <span>Video <b>{p.video_model || '—'}</b></span>
-                  <span>TTS <b>{p.tts_model || '—'}</b></span>
-                  {p.image_model && <span>Image <b>{p.image_model}</b></span>}
-                  {p.vision_model && <span>Vision <b>{p.vision_model}</b></span>}
-                  {p.music_model && <span>{t('common.music')} <b>{p.music_model}</b></span>}
-                </div>
-              </div>
-              <div className="row">
-                <Button className="sm" icon="edit" onClick={() => setEditing(p)}>{t('action.edit')}</Button>
-                <Button className="sm danger" icon="trash" onClick={() => removeProfile(p)}>{t('action.delete')}</Button>
-              </div>
+          <div className="card">
+            <div className="card-head">
+              <div><h2>{t('settings.providers')}</h2><div className="sub faint small">{t('settings.providersHint')}</div></div>
+              {!editing && <Button className="primary" icon="plus" onClick={() => setEditing({})}>{t('settings.newProfile')}</Button>}
             </div>
-          ))}
-        </div>
-      </div>
+            {profiles && !profiles.length && !editing && (
+              <Empty icon="server" title={t('settings.noProfiles')}>
+                {t('settings.noProfilesHint')}
+                <Button className="primary" icon="plus" onClick={() => setEditing({})} style={{ marginTop: 6 }}>{t('settings.addProfile')}</Button>
+              </Empty>
+            )}
+            <div className="stack">
+              {(profiles || []).map((p) => (
+                <div key={p.id} className="profile-card">
+                  <span className="ico"><Icon name="server" size={20} /></span>
+                  <div className="grow stack tight">
+                    <strong>{p.name}</strong>
+                    <div className="kv">
+                      <span className="ellipsis">{p.base_url}</span>
+                      <span>Chat <b>{p.chat_model || '—'}</b></span>
+                      <span>Video <b>{p.video_model || '—'}</b></span>
+                      <span>TTS <b>{p.tts_model || '—'}</b></span>
+                      {p.image_model && <span>Image <b>{p.image_model}</b></span>}
+                      {p.vision_model && <span>Vision <b>{p.vision_model}</b></span>}
+                      {p.music_model && <span>{t('common.music')} <b>{p.music_model}</b></span>}
+                      {p.stt_model && <span>STT <b>{p.stt_model}</b></span>}
+                    </div>
+                  </div>
+                  <div className="row">
+                    <Button className="sm" icon="edit" onClick={() => setEditing(p)}>{t('action.edit')}</Button>
+                    <Button className="sm danger" icon="trash" onClick={() => removeProfile(p)}>{t('action.delete')}</Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
 
-      {editing && (
-        <ProfileForm key={editing.id || 'new'} initial={editing.id ? editing : null}
-          onSaved={() => { setEditing(null); load(); }} onCancel={() => setEditing(null)} />
+          {editing && (
+            <ProfileForm key={editing.id || 'new'} initial={editing.id ? editing : null}
+              onSaved={() => { setEditing(null); load(); }} onCancel={() => setEditing(null)} />
+          )}
+        </div>
       )}
 
-      <div className="card">
-        <div className="card-head">
-          <div><h2>{t('settings.tokens')}</h2><div className="sub faint small">{t('settings.tokensHint')} <code>Authorization: Bearer &lt;token&gt;</code> {t('settings.tokensHintAfter')}</div></div>
-          <div className="row">
-            <a className="btn" href="#/docs"><Icon name="book" /> {t('settings.documentation')}</a>
-            <Button icon="key" onClick={createToken}>{t('settings.newToken')}</Button>
+      {tab === 'publish' && <PublishSettingsTab me={me} />}
+
+      {tab === 'tokens' && (
+        <div className="card">
+          <div className="card-head">
+            <div><h2>{t('settings.tokens')}</h2><div className="sub faint small">{t('settings.tokensHint')} <code>Authorization: Bearer &lt;token&gt;</code> {t('settings.tokensHintAfter')}</div></div>
+            <div className="row">
+              <a className="btn" href="#/docs"><Icon name="book" /> {t('settings.documentation')}</a>
+              <Button icon="key" onClick={createToken}>{t('settings.newToken')}</Button>
+            </div>
           </div>
+          {newToken && (
+            <div className="stack tight" style={{ marginBottom: 14 }}>
+              <div className="alert warn"><Icon name="alert" /><div>{t('common.copyNow')}</div></div>
+              <div className="token-box"><span className="mono grow">{newToken}</span><CopyButton text={newToken} /></div>
+            </div>
+          )}
+          {!tokens.length && <p className="faint small" style={{ margin: 0 }}>{t('settings.noTokens')}</p>}
+          {tokens.length > 0 && (
+            <div className="table-wrap">
+              <table className="table">
+                <thead><tr><th>{t('settings.colName')}</th><th>{t('settings.colPrefix')}</th><th>{t('settings.colCreated')}</th><th>{t('settings.colLastUsed')}</th><th /></tr></thead>
+                <tbody>
+                  {tokens.map((tok) => (
+                    <tr key={tok.id}>
+                      <td><strong>{tok.name}</strong></td>
+                      <td className="mono faint">{tok.prefix}…</td>
+                      <td className="muted">{timeAgo(tok.created_at, t, lang === 'en' ? 'en-US' : 'id-ID')}</td>
+                      <td className="muted">{tok.last_used_at ? timeAgo(tok.last_used_at, t, lang === 'en' ? 'en-US' : 'id-ID') : t('common.never')}</td>
+                      <td style={{ textAlign: 'right' }}><Button className="sm danger" icon="trash" onClick={() => revoke(tok)}>{t('settings.revoke')}</Button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
-        {newToken && (
-          <div className="stack tight" style={{ marginBottom: 14 }}>
-            <div className="alert warn"><Icon name="alert" /><div>{t('common.copyNow')}</div></div>
-            <div className="token-box"><span className="mono grow">{newToken}</span><CopyButton text={newToken} /></div>
-          </div>
-        )}
-        {!tokens.length && <p className="faint small" style={{ margin: 0 }}>{t('settings.noTokens')}</p>}
-        {tokens.length > 0 && (
-          <div className="table-wrap">
-            <table className="table">
-              <thead><tr><th>{t('settings.colName')}</th><th>{t('settings.colPrefix')}</th><th>{t('settings.colCreated')}</th><th>{t('settings.colLastUsed')}</th><th /></tr></thead>
-              <tbody>
-                {tokens.map((tok) => (
-                  <tr key={tok.id}>
-                    <td><strong>{tok.name}</strong></td>
-                    <td className="mono faint">{tok.prefix}…</td>
-                    <td className="muted">{timeAgo(tok.created_at, t, lang === 'en' ? 'en-US' : 'id-ID')}</td>
-                    <td className="muted">{tok.last_used_at ? timeAgo(tok.last_used_at, t, lang === 'en' ? 'en-US' : 'id-ID') : t('common.never')}</td>
-                    <td style={{ textAlign: 'right' }}><Button className="sm danger" icon="trash" onClick={() => revoke(tok)}>{t('settings.revoke')}</Button></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      )}
+
+      {tab === 'system' && isAdmin && <SystemAdminTab me={me} />}
     </>
   );
 }

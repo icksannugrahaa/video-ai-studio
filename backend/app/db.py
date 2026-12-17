@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     vision_model TEXT NOT NULL DEFAULT '',
     music_model TEXT NOT NULL DEFAULT '',
     vision_fallbacks TEXT NOT NULL DEFAULT '',
+    stt_model TEXT NOT NULL DEFAULT '',
     tts_voice TEXT NOT NULL DEFAULT '',
     clip_seconds INTEGER NOT NULL DEFAULT 5,
     created_at INTEGER NOT NULL
@@ -96,8 +97,46 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS social_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    handle TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    creds_enc TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'connected',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(user_id, platform, external_id)
+);
+CREATE TABLE IF NOT EXISTS social_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    account_id INTEGER REFERENCES social_accounts(id) ON DELETE SET NULL,
+    platform TEXT NOT NULL DEFAULT 'youtube',
+    status TEXT NOT NULL DEFAULT 'draft',
+    external_id TEXT NOT NULL DEFAULT '',
+    external_url TEXT NOT NULL DEFAULT '',
+    studio_url TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    remote_json TEXT NOT NULL DEFAULT '{}',
+    progress REAL NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    published_at INTEGER,
+    last_synced_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_social_accounts_user ON social_accounts(user_id, platform);
+CREATE INDEX IF NOT EXISTS idx_social_posts_project ON social_posts(project_id, updated_at);
 """
 
 
@@ -123,6 +162,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE profiles ADD COLUMN music_model TEXT NOT NULL DEFAULT ''")
     if "vision_fallbacks" not in profile_columns:  # comma-separated vision models tried when the first one fails
         conn.execute("ALTER TABLE profiles ADD COLUMN vision_fallbacks TEXT NOT NULL DEFAULT ''")
+    if "stt_model" not in profile_columns:  # transcribes a reference video's speech (empty = frames only)
+        conn.execute("ALTER TABLE profiles ADD COLUMN stt_model TEXT NOT NULL DEFAULT ''")
 _OPEN_CLOSE_LOCK = threading.Lock()
 
 

@@ -24,6 +24,7 @@ class ProfileBody(BaseModel):
     music_model: str = Field(default="", max_length=200)
     # vision models tried in this order when the vision model fails (comma-separated, at most four)
     vision_fallbacks: str = Field(default="", max_length=900)
+    stt_model: str = Field(default="", max_length=200)  # speech-to-text for reference videos (optional)
     tts_voice: str = Field(default="", max_length=120)
     clip_seconds: int = Field(default=5, ge=2, le=30)
 
@@ -112,7 +113,7 @@ class ModelsProbeBody(BaseModel):
 
 # Which model kinds each profile field accepts (router ``kind`` vocabulary).
 FIELD_KINDS = {"chat": ("chat", "vision"), "video": ("video",), "tts": ("tts",), "image": ("image",),
-               "music": ("music",)}
+               "music": ("music",), "stt": ("stt",)}
 # A field also lists the models whose ``capabilities`` (router catalog) name it: one model may chat,
 # make video and music at once.
 FIELD_CAPABILITY = {"video": "video", "music": "music", "image": "image"}
@@ -131,7 +132,7 @@ def _models_payload(client) -> dict:
     by_field = {
         field: sorted({m["id"] for m in models
                        if (m["kind"] in kinds or FIELD_CAPABILITY.get(field) in m.get("capabilities", ()))
-                       and not (field == "tts" and any(x in m["id"].lower() for x in _NON_HTTP_TTS))},
+                       and not (field in ("tts", "stt") and any(x in m["id"].lower() for x in _NON_HTTP_TTS))},
                       key=str.lower)
         for field, kinds in FIELD_KINDS.items()
     }

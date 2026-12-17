@@ -2,10 +2,11 @@ import React from 'react';
 import { api, fileUrl } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import { Button, Empty, StatusBadge, Switch, fmtDuration, useDialog, useToast } from '../components/kit.jsx';
-import { isPromptReviewed, markPromptReviewed, reviewAndConfirmPrompt } from '../components/PromptFixer.jsx';
+import { getReviewedPrompt, isPromptReviewed, markPromptReviewed, reviewAndConfirmPrompt } from '../components/PromptFixer.jsx';
 import JobCard from '../components/editor/JobCard.jsx';
 import MusicPanel from '../components/editor/MusicPanel.jsx';
 import Player from '../components/editor/Player.jsx';
+import PublishPanel, { ytStatusLabel } from '../components/editor/PublishPanel.jsx';
 import SettingsPanel from '../components/editor/SettingsPanel.jsx';
 import Storyboard, { promptBudget } from '../components/editor/Storyboard.jsx';
 import SeriesCard from '../components/editor/SeriesCard.jsx';
@@ -116,6 +117,7 @@ function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, on
     actions = (
       <>
         <a className="btn primary" href={fileUrl(project.id, 'final.mp4', project.updated_at)} download><Icon name="download" /> {t('next.download')}</a>
+        <Button icon="youtube" onClick={() => onTab('publish')}>{t('publish.openTabCta')}</Button>
         <Button icon="layers" title={t('music.recomposeHint')} onClick={onRecompose}>{t('music.recompose')}</Button>
       </>
     );
@@ -129,19 +131,103 @@ function NextStep({ project, clipsReady, onTab, onPlan, onMakeSong, onRender, on
   );
 }
 
-// The two rebuild choices of a song project. ``picked`` is read by the caller after the dialog
-// closes, so each switch writes into it as well as into its own state.
-function RebuildOptions({ picked, target }) {
+// Unified rebuild modal: lets the user adjust prompt, settings, export resolution, and music
+// right before rebuilding, and only runs AI prompt checking when the prompt actually changed.
+function RebuildDialogBody({ project, profiles, picked, off }) {
   const t = useT();
-  const [backup, setBackup] = React.useState(picked.backup);
-  const [newSong, setNewSong] = React.useState(picked.newSong);
+  const [state, setState] = React.useState(() => ({ ...picked }));
+  const origPrompt = (project.prompt || '').trim();
+  const origDur = Number(project.target_seconds || 30);
+
+  const update = (patch) => {
+    setState((prev) => {
+      const next = { ...prev, ...patch };
+      if ('prompt' in patch) {
+        const trimmed = (patch.prompt || '').trim();
+        const changed = trimmed !== origPrompt;
+        if (changed && !isPromptReviewed(project.id, trimmed)) {
+          next.checkPrompt = true;
+        } else if (!changed) {
+          next.checkPrompt = false;
+        }
+        if (changed && next.music_style === 'song') next.newSong = true;
+      }
+      if ('target_seconds' in patch && Number(patch.target_seconds) !== origDur && next.music_style === 'song') {
+        next.newSong = true;
+      }
+      Object.assign(picked, next);
+      return next;
+    });
+  };
+
+  const promptChanged = (state.prompt || '').trim() !== origPrompt;
+  const isSong = state.music_style === 'song' && state.music_mode !== 'none';
+
   return (
-    <div style={{ display: 'grid', gap: 12 }}>
-      <p style={{ margin: 0 }}>{t(newSong ? 'editor.replanBodyNewSong' : 'editor.replanBody')}</p>
-      <Switch checked={backup} onChange={(v) => { picked.backup = v; setBackup(v); }}
-        label={t('editor.replanBackupOpt')} hint={t('editor.replanBackupHint')} />
-      <Switch checked={newSong} onChange={(v) => { picked.newSong = v; setNewSong(v); }}
-        label={t('editor.replanNewSongOpt', { s: target })} hint={t('editor.replanNewSongHint')} />
+    <div className="stack" style={{ gap: 14 }}>
+      {off != null && isSong && (
+        <div className="alert warn"><Icon name="alert" />
+          <div>{t('editor.songOffTarget', { song: off, target: state.target_seconds })}</div></div>
+      )}
+      <p className="muted small" style={{ margin: 0 }}>
+        {t(isSong && state.newSong ? 'editor.replanBodyNewSong' : 'editor.replanBody')}
+      </p>
+
+      <label className="field">
+        <span>
+          {t('sp.prompt')}{' '}
+          {promptChanged && <span className="badge" style={{ marginLeft: 6 }}>{t('editor.rebuildPromptChanged')}</span>}
+        </span>
+        <textarea rows={4} value={state.prompt} onChange={(e) => update({ prompt: e.target.value })} />
+      </label>
+
+      <div className="grid">
+        <label className="field">{t('sp.targetDuration')}
+          <input type="number" min={5} max={3600} value={state.target_seconds}
+            onChange={(e) => update({ target_seconds: e.target.value })} />
+        </label>
+        <label className="field">{t('sp.providerProfile')}
+          <select value={state.profile_id} onChange={(e) => update({ profile_id: e.target.value })}>
+            {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        <label className="field">{t('editor.rebuildMusicMode')}
+          <select value={state.music_mode} onChange={(e) => update({ music_mode: e.target.value })}>
+            <option value="generate">{t('editor.rebuildMusicGen')}</option>
+            <option value="external">{t('editor.rebuildMusicUpload')}</option>
+            <option value="none">{t('editor.rebuildMusicNone')}</option>
+          </select>
+        </label>
+        <label className="field">{t('editor.rebuildMusicStyle')}
+          <select value={state.music_style} disabled={state.music_mode === 'none'}
+            onChange={(e) => update({ music_style: e.target.value })}>
+            <option value="song">{t('editor.rebuildStyleSong')}</option>
+            <option value="instrumental">{t('editor.rebuildStyleInst')}</option>
+          </select>
+        </label>
+      </div>
+
+      <div>
+        <div className="opt-label">{t('sp.exportRes')}</div>
+        <div className="chips">
+          {[[0, 'sp.resAuto'], [1080, 'sp.res1080'], [1440, 'sp.res1440'], [2160, 'sp.res2160']].map(([v, label]) => (
+            <button type="button" key={v}
+              className={`chip${Number(state.export_resolution) === v ? ' active' : ''}`}
+              onClick={() => update({ export_resolution: v })}>{t(label)}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className="stack tight">
+        <Switch checked={state.backup} onChange={(v) => update({ backup: v })}
+          label={t('editor.replanBackupOpt')} hint={t('editor.replanBackupHint')} />
+        {isSong && (
+          <Switch checked={state.newSong} onChange={(v) => update({ newSong: v })}
+            label={t('editor.replanNewSongOpt', { s: state.target_seconds })} hint={t('editor.replanNewSongHint')} />
+        )}
+        <Switch checked={state.checkPrompt} onChange={(v) => update({ checkPrompt: v })}
+          label={t('editor.rebuildCheckPrompt')} hint={t('editor.rebuildCheckPromptHint')} />
+      </div>
     </div>
   );
 }
@@ -179,6 +265,11 @@ export default function ProjectEditor({ projectId }) {
   const dirtyRef = React.useRef(dirty);
   dirtyRef.current = dirty;
   const apply = React.useCallback((data) => {
+    // A canceled or failed job can leave a scene marked "running" in the database.
+    // Nothing makes that clip while no job is active, so show it as not built.
+    if (!data.active_job && data.scenes.some((s) => s.clip_status === 'running')) {
+      data = { ...data, scenes: data.scenes.map((s) => (s.clip_status === 'running' ? { ...s, clip_status: 'pending' } : s)) };
+    }
     setProject(data);
     if (!dirtyRef.current) setScenes(data.scenes.map((s) => ({ ...s })));
   }, []);
@@ -192,6 +283,13 @@ export default function ProjectEditor({ projectId }) {
     api.get('/genres').then(setGenres).catch(() => {});
   }, [load]);
   React.useEffect(() => { if (project) setTitle(project.title); }, [project?.title]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A project that already has scenes was already built from its current prompt:
+  // remember it as reviewed so Rebuild won't re-check an unchanged prompt.
+  React.useEffect(() => {
+    if (project?.scenes?.length && getReviewedPrompt(project.id) === null && (project.prompt || '').trim()) {
+      markPromptReviewed(project.id, project.prompt);
+    }
+  }, [project?.id, project?.scenes?.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const active = project?.active_job;
   const previewJob = project?.preview_job;
@@ -367,32 +465,36 @@ export default function ProjectEditor({ projectId }) {
     await run(() => api.post(`/projects/${projectId}/render`, { confirm: true }), resume ? t('editor.renderResumed') : t('editor.renderStarted'));
   }
 
-  async function ensurePromptReviewed() {
-    const trimmed = (project.prompt || '').trim();
-    if (!trimmed || !project.profile_id || isPromptReviewed(project.id, trimmed)) return true;
-    if (checkingRef.current) return false;
+  async function ensurePromptReviewed(override = null) {
+    const promptText = override?.prompt ?? project.prompt;
+    const trimmed = (promptText || '').trim();
+    const forceCheck = Boolean(override?.force);
+    if (!trimmed || !(override?.profile_id || project.profile_id)) return { ok: true, prompt: promptText };
+    if (!forceCheck && isPromptReviewed(project.id, trimmed)) return { ok: true, prompt: promptText };
+    if (checkingRef.current) return { ok: false, prompt: promptText };
     checkingRef.current = true;
     setCheckingPrompt(true);
     try {
       const res = await reviewAndConfirmPrompt({
-        prompt: project.prompt,
+        prompt: promptText,
         genre: o.genre || 'auto',
         preset: project.preset,
-        target_seconds: project.target_seconds,
+        target_seconds: override?.target_seconds ?? project.target_seconds,
         language: project.language,
-        profile_id: project.profile_id,
+        profile_id: override?.profile_id ?? project.profile_id,
         dialog,
         toast,
         t,
         mode: 'beforeStart',
       });
-      if (res.action === 'cancel') return false;
-      if (res.action === 'apply' && res.prompt.trim() !== trimmed) {
-        const updated = await run(() => api.patch(`/projects/${projectId}`, { prompt: res.prompt }), t('fixer.applied'));
-        if (!updated) return false;
+      if (res.action === 'cancel') return { ok: false, prompt: promptText };
+      const finalPrompt = res.action === 'apply' ? (res.prompt || promptText) : promptText;
+      if (!override && res.action === 'apply' && finalPrompt.trim() !== trimmed) {
+        const updated = await run(() => api.patch(`/projects/${projectId}`, { prompt: finalPrompt }), t('fixer.applied'));
+        if (!updated) return { ok: false, prompt: promptText };
       }
-      if (res.reviewed) markPromptReviewed(project.id, res.prompt);
-      return true;
+      if (res.reviewed) markPromptReviewed(project.id, finalPrompt);
+      return { ok: true, prompt: finalPrompt };
     } finally {
       checkingRef.current = false;
       setCheckingPrompt(false);
@@ -400,14 +502,14 @@ export default function ProjectEditor({ projectId }) {
   }
 
   async function startMakeSong() {
-    if (!(await ensurePromptReviewed())) return;
+    if (!(await ensurePromptReviewed()).ok) return;
     await run(() => api.post(`/projects/${projectId}/music-generate`), t('music.autoStarted', { model: project.music_model }));
   }
 
   async function plan() {
     askNotifyPermission();
-    if (!(await ensurePromptReviewed())) return;
     if (!project.scenes.length) {
+      if (!(await ensurePromptReviewed()).ok) return;
       const res = await run(() => api.post(`/projects/${projectId}/plan`));
       if (res) {
         if (res.music_started || res.kind === 'music') {
@@ -420,70 +522,91 @@ export default function ProjectEditor({ projectId }) {
       }
       return;
     }
-    if (o.music_style === 'song') {
-      await rebuildSong();
-      return;
-    }
-    // Rebuild starts from scratch; the current result can be kept as a backup first.
-    const choice = await dialog.choose({
-      title: t('editor.replanTitle'),
-      body: t('editor.replanBody'),
-      choices: [
-        { value: 'clear', label: t('editor.replanNoBackup'), danger: true },
-        { value: 'backup', label: t('editor.replanWithBackup'), primary: true },
-      ],
-    });
-    if (!choice) return;
-    setGuide({ newSong: false, backup: choice === 'backup', after: project.jobs[0]?.id || 0 });
-    setWriting(true);
-    const done = await run(() => api.post(`/projects/${projectId}/plan`, { reset: true, backup: choice === 'backup' }),
-      t(choice === 'backup' ? 'editor.replanBackedUp' : 'editor.planStarted'));
-    setWriting(false);
-    if (!done) setGuide(null);
-    setBackupsVersion((v) => v + 1);
+    await rebuildProject();
   }
 
-  // Song mode: whether to back up and whether to start over with new lyrics and a new song are
-  // two separate choices. A song far from the target is kept by a plain rebuild (the video
-  // follows the song), so a new song is pre-selected then.
-  async function rebuildSong() {
+  // Unified Rebuild modal: opens immediately (no pre-dialog prompt-check wait!), lets the user
+  // edit prompt, settings, export resolution, and music, and only checks the prompt when changed.
+  async function rebuildProject() {
     const off = project.song_off_target ? Math.round(project.song_seconds) : null;
-    const picked = { backup: true, newSong: off != null };
+    const promptUnreviewed = Boolean((project.prompt || '').trim())
+      && !isPromptReviewed(project.id, project.prompt);
+    const picked = {
+      prompt: project.prompt || '',
+      target_seconds: Number(project.target_seconds || 30),
+      profile_id: String(project.profile_id || profiles[0]?.id || ''),
+      music_mode: o.music_mode || 'generate',
+      music_style: o.music_style || 'instrumental',
+      export_resolution: Number(o.export_resolution || 0),
+      backup: true,
+      newSong: off != null || promptUnreviewed,
+      checkPrompt: promptUnreviewed,
+    };
     const ok = await dialog.confirm({
       title: t('editor.replanTitle'),
-      body: (
-        <>
-          {off != null && (
-            <div className="alert warn" style={{ marginBottom: 12 }}><Icon name="alert" />
-              <div>{t('editor.songOffTarget', { song: off, target: project.target_seconds })}</div></div>
-          )}
-          <RebuildOptions picked={picked} target={project.target_seconds} />
-        </>
-      ),
+      wide: true,
+      body: <RebuildDialogBody project={project} profiles={profiles} picked={picked} off={off} />,
       confirmLabel: t('editor.replan'),
     });
     if (!ok) return;
-    const body = { reset: true, backup: picked.backup, rewrite_song: picked.newSong };
+
+    let finalPrompt = (picked.prompt || '').trim() || project.prompt;
+    if (picked.checkPrompt) {
+      const checked = await ensurePromptReviewed({
+        prompt: finalPrompt,
+        target_seconds: Number(picked.target_seconds) || project.target_seconds,
+        profile_id: picked.profile_id ? Number(picked.profile_id) : project.profile_id,
+        force: true,
+      });
+      if (!checked.ok) return;
+      finalPrompt = checked.prompt;
+    } else {
+      markPromptReviewed(project.id, finalPrompt);
+    }
+
+    const patch = {};
+    if (finalPrompt.trim() !== (project.prompt || '').trim()) patch.prompt = finalPrompt;
+    if (Number(picked.target_seconds) !== Number(project.target_seconds)) patch.target_seconds = Number(picked.target_seconds);
+    if (String(picked.profile_id || '') !== String(project.profile_id || '')) {
+      patch.profile_id = picked.profile_id ? Number(picked.profile_id) : null;
+    }
+    const optPatch = {};
+    if (picked.music_mode !== (o.music_mode || 'generate')) optPatch.music_mode = picked.music_mode;
+    if (picked.music_style !== (o.music_style || 'instrumental')) optPatch.music_style = picked.music_style;
+    if (Number(picked.export_resolution) !== Number(o.export_resolution || 0)) {
+      optPatch.export_resolution = Number(picked.export_resolution);
+    }
+    if (Object.keys(optPatch).length) patch.options = optPatch;
+    if (Object.keys(patch).length) {
+      const saved = await run(() => api.patch(`/projects/${projectId}`, patch));
+      if (!saved) return;
+    }
+
+    const isSong = picked.music_style === 'song' && picked.music_mode !== 'none';
+    const rewriteSong = isSong && Boolean(picked.newSong);
+    const body = { reset: true, backup: picked.backup, rewrite_song: rewriteSong };
     const after = project.jobs[0]?.id || 0;
-    setGuide({ newSong: picked.newSong, backup: picked.backup, after });
-    if (picked.newSong) {
-      setWriting(true);
-      const done = await run(() => api.post(`/projects/${projectId}/plan`, body));
-      setWriting(false);
-      if (done) {
-        toast(done.music_started ? t('editor.songRewrittenAuto', { s: project.target_seconds, model: project.music_model })
-          : t('editor.songRewritten', { s: project.target_seconds }), 'ok');
-      }
-      setBackupsVersion((v) => v + 1);
-      if (!done) setGuide(null); else if (!done.music_started) setTab('music');
+    setGuide({ newSong: rewriteSong, backup: picked.backup, after });
+    setWriting(true);
+    const done = await run(
+      () => api.post(`/projects/${projectId}/plan`, body),
+      rewriteSong ? undefined : t(picked.backup ? 'editor.replanBackedUp' : 'editor.planStarted'),
+    );
+    setWriting(false);
+    setBackupsVersion((v) => v + 1);
+    if (!done) {
+      setGuide(null);
       return;
     }
-    setWriting(true);
-    const done = await run(() => api.post(`/projects/${projectId}/plan`, body),
-      t(picked.backup ? 'editor.replanBackedUp' : 'editor.planStarted'));
-    setWriting(false);
-    if (!done) setGuide(null);
-    setBackupsVersion((v) => v + 1);
+    if (rewriteSong) {
+      toast(
+        done.music_started
+          ? t('editor.songRewrittenAuto', { s: Number(picked.target_seconds), model: project.music_model })
+          : t('editor.songRewritten', { s: Number(picked.target_seconds) }),
+        'ok',
+      );
+      if (!done.music_started) setTab('music');
+    }
   }
   async function regenerate(i) {
     // The scenes continuing from this one start from its last frame, so the server remakes them too.
@@ -546,11 +669,15 @@ export default function ProjectEditor({ projectId }) {
     ? [ideaStep, { label: t('step.song'), done: Boolean(o.lyrics && o.music_file) }, storyboardStep, clipsStep, finalStep]
     : [ideaStep, storyboardStep, clipsStep,
       { label: t('step.music'), done: project.scenes.length > 0 && (o.music_mode === 'none' || Boolean(o.music_file)) }, finalStep];
+  const nextStepRenders = !busy && !guide && Boolean(project.profile_id) && project.scenes.length > 0
+    && (clipsReady < project.scenes.length || !hasFinal);
   const failedScenes = project.scenes.filter((s) => sceneState(s) === 'failed').length;
+  const latestPost = (project.publish_posts || [])[0];
   const tabs = [
     ['storyboard', 'layers', t('editor.tabStoryboard'), project.scenes.length ? <span className="count">{project.scenes.length}</span> : null, failedScenes > 0],
     ['music', 'music', t('editor.tabMusic'), null, o.music_mode === 'external' && !o.music_file],
     ['edit', 'wand', t('editor.tabEdit'), null, false],
+    ['publish', 'youtube', t('editor.tabPublish'), latestPost ? <span className="count">{ytStatusLabel(latestPost.status, t)}</span> : null, latestPost?.status === 'failed'],
     ['settings', 'sliders', t('editor.tabSettings'), null, !project.profile_id],
   ];
 
@@ -561,7 +688,8 @@ export default function ProjectEditor({ projectId }) {
         <input className="title-input" value={title} placeholder={t('editor.projectPlaceholder', { id: project.id })} aria-label={t('editor.projectTitle')}
           onChange={(e) => setTitle(e.target.value)} onBlur={saveTitle}
           onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
-        <StatusBadge status={busy ? 'rendering' : project.status} label={busy ? t('status.running') : undefined} />
+        <StatusBadge status={busy ? 'rendering' : project.status === 'error' && lastJob?.status === 'canceled' ? 'canceled' : project.status}
+          label={busy ? t('status.running') : undefined} />
       </div>
       <Stepper steps={steps} />
 
@@ -577,12 +705,14 @@ export default function ProjectEditor({ projectId }) {
           )}
           {(!guide || (busy && !['plan', 'music'].includes(active.kind))) && lastJob && (busy || ['failed', 'canceled'].includes(lastJob.status)) && (
             <JobCard job={lastJob} scenes={project.scenes} onSelectScene={selectScene}
+              song={o.music_style === 'song' && o.music_mode !== 'none'}
               onCancel={async () => {
                 if (await dialog.confirm({ title: t('editor.cancelJobTitle'), body: t('editor.cancelJobBody'), confirmLabel: t('editor.cancelJobConfirm'), danger: true })) {
                   run(() => api.post(`/jobs/${lastJob.id}/cancel`), t('editor.jobCanceled'));
                 }
               }}
-              onResume={() => startRender(true)}
+              // The next-step card below already offers render / resume; one button is enough.
+              onResume={nextStepRenders ? null : () => startRender(true)}
               onPreview={clipsReady > 0 ? startPreview : null} previewJob={previewJob} />
           )}
           <Player project={project} source={source} setSource={setSource} selected={selected} />
@@ -615,7 +745,7 @@ export default function ProjectEditor({ projectId }) {
 
           {tab === 'storyboard' && (
             <Storyboard project={project} scenes={scenes} setScenes={setScenes} dirty={dirty} setDirty={setDirty}
-              busy={busy} checkingPrompt={checkingPrompt} selected={selected} onSelect={selectScene} onSave={saveScenes} onReset={resetScenes}
+              busy={busy} liveJob={busy ? active : null} checkingPrompt={checkingPrompt} selected={selected} onSelect={selectScene} onSave={saveScenes} onReset={resetScenes}
               onRegenerate={regenerate} onPlan={plan} saving={saving} run={run} />
           )}
           {tab === 'music' && (
@@ -642,6 +772,9 @@ export default function ProjectEditor({ projectId }) {
                 {busy && <span className="faint small">{t('editor.waitJob')}</span>}
               </div>
             </div>
+          )}
+          {tab === 'publish' && (
+            <PublishPanel project={project} busy={busy} setOption={setOption} onRefreshProject={load} />
           )}
           {tab === 'settings' && (
             <SettingsPanel project={project} profiles={profiles} presets={presets} genres={genres} busy={busy} run={run} onDelete={removeProject} />

@@ -6,7 +6,6 @@ import { useI18n } from './i18n.jsx';
 import Projects from './pages/Projects.jsx';
 import ProjectEditor from './pages/ProjectEditor.jsx';
 import Settings from './pages/Settings.jsx';
-import Admin from './pages/Admin.jsx';
 import ApiDocs from './pages/ApiDocs.jsx';
 
 function useHashRoute() {
@@ -139,6 +138,16 @@ function Shell() {
   React.useEffect(() => {
     api.get('/auth/me').then(setUser).catch(() => setUser(null));
   }, []);
+  // Sticky bars inside a page sit right under the mobile header; share its height.
+  React.useEffect(() => {
+    const bar = document.querySelector('.mobile-bar');
+    if (!bar || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => {
+      document.documentElement.style.setProperty('--mobile-bar-h', `${bar.offsetHeight}px`);
+    });
+    ro.observe(bar);
+    return () => ro.disconnect();
+  }, [user]);
 
   if (user === undefined) {
     return <div className="login-wrap"><Icon name="loader" size={28} className="spin" /></div>;
@@ -153,23 +162,25 @@ function Shell() {
   const projectMatch = route.match(/^\/projects\/(\d+)/);
   let page;
   if (projectMatch) page = <ProjectEditor key={projectMatch[1]} projectId={Number(projectMatch[1])} />;
-  else if (route.startsWith('/settings')) page = <Settings />;
+  else if (route.startsWith('/settings')) page = <Settings me={user} route={route} />;
+  else if (route.startsWith('/admin') && user.role === 'admin') page = <Settings me={user} route="/settings?tab=system" />;
   else if (route.startsWith('/docs')) page = <ApiDocs />;
-  else if (route.startsWith('/admin') && user.role === 'admin') page = <Admin me={user} />;
   else page = <Projects />;
 
   const items = [
     ['/projects', 'folder', t('nav.projects')],
     ['/settings', 'settings', t('nav.settings')],
     ['/docs', 'book', t('nav.docs')],
-    ...(user.role === 'admin' ? [['/admin', 'shield', t('nav.admin')]] : []),
   ];
-  const nav = items.map(([path, icon, label]) => (
-    <button key={path} className={`nav-item${route.startsWith(path) ? ' active' : ''}`}
-      onClick={() => go(path)} title={collapsed ? label : undefined}>
-      <Icon name={icon} size={18} /> {!collapsed && <span className="nav-label">{label}</span>}
-    </button>
-  ));
+  const nav = items.map(([path, icon, label]) => {
+    const active = route.startsWith(path) || (path === '/settings' && route.startsWith('/admin'));
+    return (
+      <button key={path} className={`nav-item${active ? ' active' : ''}`}
+        onClick={() => go(path)} title={collapsed ? label : undefined}>
+        <Icon name={icon} size={18} /> {!collapsed && <span className="nav-label">{label}</span>}
+      </button>
+    );
+  });
   const themeLabel = t(theme === 'dark' ? 'theme.toLight' : 'theme.toDark');
   const themeBtn = (
     <button className="btn ghost icon" onClick={toggleTheme} title={themeLabel} aria-label={themeLabel}>

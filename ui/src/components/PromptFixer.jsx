@@ -8,14 +8,23 @@ const STORAGE_PREFIX = 'sav-prompt-reviewed-';
 export function markPromptReviewed(projectId, prompt) {
   if (!projectId) return;
   try {
-    sessionStorage.setItem(`${STORAGE_PREFIX}${projectId}`, (prompt || '').trim());
+    localStorage.setItem(`${STORAGE_PREFIX}${projectId}`, (prompt || '').trim());
   } catch { /* private mode */ }
+}
+
+export function getReviewedPrompt(projectId) {
+  if (!projectId) return null;
+  try {
+    return localStorage.getItem(`${STORAGE_PREFIX}${projectId}`);
+  } catch {
+    return null;
+  }
 }
 
 export function isPromptReviewed(projectId, prompt) {
   if (!projectId) return false;
   try {
-    return sessionStorage.getItem(`${STORAGE_PREFIX}${projectId}`) === (prompt || '').trim();
+    return localStorage.getItem(`${STORAGE_PREFIX}${projectId}`) === (prompt || '').trim();
   } catch {
     return false;
   }

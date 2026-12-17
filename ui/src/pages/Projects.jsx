@@ -3,7 +3,11 @@ import { api, fileUrl } from '../api.js';
 import { go } from '../App.jsx';
 import Icon from '../components/Icon.jsx';
 import { Button, Empty, RatioIcon, StatusBadge, fmtDuration, timeAgo, useDialog, useToast } from '../components/kit.jsx';
+import { ytStatusLabel } from '../components/editor/PublishPanel.jsx';
+import { overallProgress } from '../components/editor/shared.js';
 import { markPromptReviewed, reviewAndConfirmPrompt } from '../components/PromptFixer.jsx';
+import { enhancePrompt } from '../components/PromptEnhancer.jsx';
+import VideoInspiration from '../components/VideoInspiration.jsx';
 import { useT, useI18n } from '../i18n.jsx';
 
 const EXAMPLES = ['projects.ex1', 'projects.ex2', 'projects.ex3', 'projects.ex4'];
@@ -32,6 +36,9 @@ function Composer({ presets, profiles, genres }) {
   const [custom, setCustom] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
+  const [enhancing, setEnhancing] = React.useState(false);
+  const [inspOpen, setInspOpen] = React.useState(false);
+  const [reference, setReference] = React.useState(null); // { text, title } from a reference video
   const reviewedRef = React.useRef('');
   const musicTouched = React.useRef(false);
   const area = React.useRef(null);
@@ -87,14 +94,42 @@ function Composer({ presets, profiles, genres }) {
     }
   }
 
-  async function create(e) {
+  const language = lang === 'en' ? 'en-US' : 'id-ID';
+
+  async function enhance() {
+    if (busy || checking || enhancing || !form.prompt.trim()) return;
+    setEnhancing(true);
+    const next = await enhancePrompt({
+      prompt: form.prompt, genre: form.genre, preset: form.preset, target_seconds: form.target_seconds,
+      language, profile_id: form.profile_id || profiles[0]?.id, dialog, toast, t,
+    });
+    setEnhancing(false);
+    if (next) {
+      setForm((f) => ({ ...f, prompt: next }));
+      toast(t('enhance.applied'), 'ok');
+    }
+  }
+
+  function applyInspiration({ prompt, reference: ref, title, genre: suggested, plan }) {
+    setInspOpen(false);
+    const genreId = form.genre === 'auto' && genres.some((g) => g.id === suggested) ? suggested : form.genre;
+    const attached = ref ? { text: ref, title } : null;
+    setForm((f) => ({ ...f, prompt, genre: genreId }));
+    setReference(attached);
+    if (plan) create(null, { prompt, genre: genreId, reference: attached, plan: true });
+    else area.current?.focus();
+  }
+
+  // opts (from a reference video): { prompt, genre, reference, plan } — plan queues the storyboard right away
+  async function create(e, opts = {}) {
     e?.preventDefault();
     if (busy || checking) return;
-    const trimmed = form.prompt.trim();
+    const trimmed = (opts.prompt ?? form.prompt).trim();
     if (!trimmed) { area.current?.focus(); return; }
     setBusy(true);
-    let finalPrompt = form.prompt;
-    let reviewed = reviewedRef.current === trimmed;
+    let finalPrompt = opts.prompt ?? form.prompt;
+    let reviewed = Boolean(opts.plan) || reviewedRef.current === trimmed;
+    const ref = opts.reference !== undefined ? opts.reference : reference;
     if (profiles.length > 0 && !reviewed) {
       setChecking(true);
       const res = await reviewAndConfirmPrompt({
@@ -117,17 +152,27 @@ function Composer({ presets, profiles, genres }) {
       }
     }
     try {
-      const { genre: genreId, episodes, music_mode, music_style, ...rest } = form;
+      const { genre: formGenre, episodes, music_mode, music_style, ...rest } = form;
+      const genreId = opts.genre || formGenre;
       const project = await api.post('/projects', {
         ...rest, prompt: finalPrompt, target_seconds: Number(form.target_seconds), profile_id: form.profile_id ? Number(form.profile_id) : null,
         options: {
           genre: genreId,
-          episodes: seriesOk ? Number(episodes) : 1,
+          episodes: genres.find((g) => g.id === genreId)?.series ? Number(episodes) : 1,
           music_mode,
           music_style,
+          ...(ref?.text ? { reference_video: ref.text } : {}),
         },
       });
       if (reviewed) markPromptReviewed(project.id, finalPrompt);
+      if (opts.plan) {
+        try {
+          await api.post(`/projects/${project.id}/plan`);
+          toast(t('editor.planStarted'), 'ok');
+        } catch (err) {
+          toast(err.message, 'bad');
+        }
+      }
       go(`/projects/${project.id}`);
     } catch (err) {
       toast(err.message, 'bad');
@@ -136,6 +181,11 @@ function Composer({ presets, profiles, genres }) {
   }
 
   return (
+    <>
+    {inspOpen && (
+      <VideoInspiration profileId={form.profile_id || profiles[0]?.id} language={language}
+        targetSeconds={form.target_seconds} onClose={() => setInspOpen(false)} onUse={applyInspiration} />
+    )}
     <form className="card composer" onSubmit={create}>
       <div className="composer-body">
         <div>
@@ -145,6 +195,19 @@ function Composer({ presets, profiles, genres }) {
         <textarea ref={area} value={form.prompt} placeholder={t('projects.promptPlaceholder')}
           onChange={(e) => setForm({ ...form, prompt: e.target.value })}
           onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') create(); }} />
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <Button type="button" icon="film" className="sm" disabled={busy || !profiles.length} onClick={() => setInspOpen(true)}>
+            {t('insp.open')}
+          </Button>
+          {reference && (
+            <span className="ref-chip" title={reference.text}>
+              <Icon name="link" size={13} />
+              <span>{t('insp.attached')}{reference.title ? `: ${reference.title}` : ''}</span>
+              <button type="button" className="btn ghost icon sm" aria-label={t('insp.detach')} title={t('insp.detach')}
+                onClick={() => setReference(null)}><Icon name="x" size={12} /></button>
+            </span>
+          )}
+        </div>
         {!form.prompt && (
           <div className="examples">
             {EXAMPLES.map((ex) => <button type="button" key={ex} className="example" onClick={() => setForm({ ...form, prompt: t(ex) })}>{t(ex)}</button>)}
@@ -249,8 +312,13 @@ function Composer({ presets, profiles, genres }) {
         </label>
         <div className="row">
           <span className="kbd">⌘/Ctrl + Enter</span>
+          <Button type="button" icon="layers" loading={enhancing}
+            disabled={busy || checking || enhancing || !form.prompt.trim() || !profiles.length} onClick={enhance}
+            title={t('enhance.hint')}>
+            {t('enhance.btn')}
+          </Button>
           <Button type="button" icon="wand" loading={checking && !busy}
-            disabled={busy || !form.prompt.trim() || !profiles.length} onClick={checkPrompt}>
+            disabled={busy || enhancing || !form.prompt.trim() || !profiles.length} onClick={checkPrompt}>
             {t('fixer.checkBtn')}
           </Button>
           <Button className="primary" icon="sparkles" loading={busy} type="submit" disabled={!form.prompt.trim() || checking}>
@@ -259,6 +327,7 @@ function Composer({ presets, profiles, genres }) {
         </div>
       </div>
     </form>
+    </>
   );
 }
 
@@ -269,7 +338,8 @@ function Thumb({ project }) {
     : project.files?.includes('preview.mp4') ? fileUrl(project.id, 'preview.mp4', project.updated_at)
       : project.thumb_clip ? fileUrl(project.id, project.thumb_clip) : null;
   const job = project.active_job;
-  const progress = job ? job.progress : project.scene_count ? project.clips_ready / project.scene_count : 0;
+  const progress = job ? overallProgress(job, project.clips_ready, project.scene_count)
+    : project.scene_count ? project.clips_ready / project.scene_count : 0;
   return (
     <div className="pthumb"
       onMouseEnter={() => ref.current?.play().catch(() => {})}
@@ -278,7 +348,12 @@ function Thumb({ project }) {
         ? <video ref={ref} src={`${src}#t=1`} muted loop playsInline preload="metadata" />
         : <div className="placeholder"><Icon name="film" size={26} strokeWidth={1.5} />{project.scene_count ? t('projects.sceneCount', { n: project.scene_count }) : t('projects.noVideo')}</div>}
       <div className="overlay">
-        <StatusBadge status={job ? job.status : project.status} label={job ? `${Math.round(job.progress * 100)}%` : undefined} />
+        <StatusBadge status={job ? job.status : project.status} label={job ? `${Math.round(progress * 100)}%` : undefined} />
+        {project.publish_summary && (
+          <span className={`yt-pill yt-${project.publish_summary.status}`} title={`YouTube: ${ytStatusLabel(project.publish_summary.status, t)}`}>
+            <Icon name="youtube" size={11} /> {ytStatusLabel(project.publish_summary.status, t)}
+          </span>
+        )}
       </div>
       {project.total_seconds > 0 && <span className="dur">{fmtDuration(project.total_seconds, t)}</span>}
       {(job || (project.status !== 'done' && progress > 0)) && <div className="bar"><div style={{ width: `${progress * 100}%` }} /></div>}

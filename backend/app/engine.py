@@ -26,6 +26,8 @@ from app.gates import COMPOSE_LOCK, VIDEO_WORKERS_KEY, VideoGate
 from app.pipeline import genres, media, planner, presets, rig, subtitles
 from app.pipeline.text import split_sentences
 from app.providers import ProviderClient, ProviderError
+from app.publishing import service as pub_service
+from app.publishing.youtube import YouTubeClient, YouTubeError
 from app.db import dumps
 from app.repo import Repo
 from app.security import SecretBox
@@ -40,7 +42,7 @@ NON_BLOCKING_MAX_TAKES = 2
 KEYFRAME_PROVIDER_FAILS = 2  # consecutive image-provider errors (e.g. 524 bursts) before skipping keyframe
 # Back-off before retry 2 and 3: upstream rate limits / busy queues need time,
 # instant retries just fail the same way (seen live: CodeBuddy 429 bursts).
-CLIP_RETRY_DELAYS = (30, 90)
+CLIP_RETRY_DELAYS = (30, 90, 180, 300)  # an unstable router connection can stay down for minutes (project 24)
 # Back-off before asking the chat model about a last frame again: a skipped check let a
 # wrong first clip seed a whole chain (router accounts in cooldown, seen live).
 END_CHECK_DELAYS = (15, 30, 60, 90)  # the vision model failing (seen: 403/404 bursts) is asked again
@@ -54,6 +56,11 @@ GAIN_LIMIT = 0.15  # most a chain's colour may be corrected
 MAX_SLOWDOWN = 1.15  # more than this is noticeable
 MIN_STILL_TAIL = 0.5  # seconds; a shorter hold reads as a natural beat
 MIN_CUT_TAIL = 0.12  # seconds; before a continuing cut even a short hold reads as a stop
+
+
+def _image_size(width: int, height: int) -> str:
+    """OpenAI / Muse-compatible aspect size string for image generation and edits."""
+    return "1792x1024" if width > height else "1024x1792" if height > width else "1024x1024"
 
 
 def clip_chains(scenes: list[dict], *, continuity: bool, bible: bool) -> list[list[dict]]:
@@ -268,11 +275,13 @@ class Workspace:
 
 
 class Engine:
-    def __init__(self, settings: Settings, repo: Repo, box: SecretBox, client_factory=ProviderClient):
+    def __init__(self, settings: Settings, repo: Repo, box: SecretBox, client_factory=ProviderClient,
+                 youtube_client: YouTubeClient | None = None):
         self.settings = settings
         self.repo = repo
         self.box = box
         self.client_factory = client_factory
+        self.youtube_client = youtube_client or YouTubeClient()
         self._vision_ok: dict[int, str] = {}  # job id -> the vision model that answered last
         # every clip of every job goes through here: at most the admin's "max video workers" at once
         self.video_gate = VideoGate(lambda: self.repo.db.get_setting(VIDEO_WORKERS_KEY, "1"))
@@ -297,7 +306,8 @@ class Engine:
     def run(self, job: dict) -> dict:
         handlers = {"plan": self.run_plan, "edit": self.run_edit, "render": self.run_render,
                     "regenerate": self.run_regenerate, "compose": self.run_compose,
-                    "music_prompt": self.run_music_prompt, "preview": self.run_preview, "music": self.run_music}
+                    "music_prompt": self.run_music_prompt, "preview": self.run_preview, "music": self.run_music,
+                    "publish": self.run_publish}
         if job["kind"] not in handlers:
             raise JobFailed(f"jenis job tidak dikenal: {job['kind']}")
         try:
@@ -323,6 +333,7 @@ class Engine:
             genre=project["options"].get("genre") or genres.DEFAULT,
             episode=episode_context(project["options"]), bible=fixed_bible(project["options"]),
             fixed_clip=planner.fixed_clip(profile.get("video_model") or ""),
+            reference=project["options"].get("reference_video") or "",
         )
         context = episode_context(project["options"])
         if context and context["number"] <= 1 and not (context["outline"] or {}).get("episodes") \
@@ -533,6 +544,7 @@ class Engine:
                                tmp_dir="tmp_preview" if job["kind"] == "preview" else "tmp")
         if not partial:
             self.repo.update_project(job["user_id"], project["id"], {"status": "done"})
+            self._maybe_queue_auto_post(job, project)
         return {**result, "partial": partial, "scenes_used": [s["idx"] + 1 for s in chosen]}
 
     def run_preview(self, job: dict) -> dict:
@@ -632,7 +644,65 @@ class Engine:
             self.repo.update_project(job["user_id"], project["id"], {"status": "error"})
             raise
         self.repo.update_project(job["user_id"], project["id"], {"status": "done"})
+        self._maybe_queue_auto_post(job, project)
         return result
+
+    def _maybe_queue_auto_post(self, job: dict, project: dict) -> None:
+        """If auto-post to YouTube is enabled on this project, queue a publish job automatically."""
+        opts = project.get("options") or {}
+        if not opts.get("auto_post_youtube"):
+            return
+        user_id, project_id = job["user_id"], project["id"]
+        posts = self.repo.social_posts_for_project(user_id, project_id, platform="youtube")
+        draft = next((p for p in posts if not p.get("external_id") and p.get("status") in ("draft", "failed")), None)
+        if draft is None:
+            if any(p.get("external_id") for p in posts):
+                return
+            default_acc = self.repo.default_social_account(user_id, "youtube")
+            if not default_acc:
+                return
+            defaults = pub_service.get_user_youtube_defaults(self.repo.db, user_id)
+            payload = pub_service.normalize_post_payload(
+                defaults,
+                fallback_title=project.get("title") or f"Video #{project_id}",
+                default_lang=project.get("language") or "id-ID",
+            )
+            draft = self.repo.create_social_post(
+                user_id, project_id, account_id=default_acc["id"], platform="youtube", status="draft", payload=payload,
+            )
+        if not draft.get("account_id"):
+            default_acc = self.repo.default_social_account(user_id, "youtube")
+            if not default_acc:
+                return
+            self.repo.update_social_post(user_id, draft["id"], account_id=default_acc["id"])
+        self.repo.create_job(user_id, project_id, "publish", {"post_id": draft["id"], "platform": "youtube"})
+
+    def run_publish(self, job: dict) -> dict:
+        post_id = int((job.get("payload") or {}).get("post_id") or 0)
+        if not post_id:
+            raise JobFailed("post_id publish tidak ditemukan")
+        try:
+            updated = pub_service.publish_youtube_post(
+                self.repo,
+                self.box,
+                self.youtube_client,
+                self.settings.projects_dir,
+                job["user_id"],
+                post_id,
+                on_progress=lambda pct, msg: self._progress(job, pct, msg),
+                is_canceled=lambda: self.repo.job_status(job["id"]) in STOPPED,
+            )
+        except InterruptedError as exc:
+            raise JobCanceled() from exc
+        except YouTubeError as exc:
+            raise JobFailed(exc.message) from exc
+        return {
+            "post_id": updated["id"],
+            "status": updated["status"],
+            "external_id": updated.get("external_id") or "",
+            "external_url": updated.get("external_url") or "",
+            "studio_url": updated.get("studio_url") or "",
+        }
 
     def _ensure_song(self, job, project, profile, client, scenes) -> dict:
         """Song mode: fill in missing lyrics / music prompt before any clip is billed,
@@ -661,7 +731,7 @@ class Engine:
     # clips ------------------------------------------------------------
     def _generate_clips(self, job, project, profile, client, preset, scenes, ws, p0, p1, only: set | None = None) -> None:
         todo_ids = {s["id"] for s in scenes if not (s["clip_status"] == "done" and s["clip_version"] == s["version"]
-                                                     and s["clip_file"] and ws.path(s["clip_file"]).exists())}
+                                                     and s["clip_file"] and self._real_clip(ws, s))}
         if only is not None:  # one scene on its own: the scenes after it wait for a render
             todo_ids &= only
         if not todo_ids:
@@ -688,6 +758,22 @@ class Engine:
         def run_chain(chain: list[dict]) -> None:
             remade = False  # the previous clip of this chain changed in this job
             counting: dict = {}  # rig per counted noun, built once a clip of the chain ends right
+            anchor: bytes | None = None  # chain[0]'s last frame: colour/exposure anchor for all continuing hops
+
+            def chain_anchor() -> bytes | None:
+                nonlocal anchor
+                if anchor is not None or not chain:
+                    return anchor
+                head = next((s for s in self.repo.scenes(project["id"]) if s["id"] == chain[0]["id"]), None)
+                if head and head.get("clip_file") and ws.path(head["clip_file"]).exists():
+                    try:
+                        frame = media.last_frame_png(ws.path(head["clip_file"]),
+                                                     ws.path("frames", f"scene_{head['idx']}_last.png"))
+                        anchor = frame.read_bytes()
+                    except media.MediaError:
+                        pass
+                return anchor
+
             for scene in chain:
                 if stop.is_set():
                     return
@@ -706,12 +792,15 @@ class Engine:
                         state["total"] += 1
                 remade = True
                 seed = None
+                ref = chain_anchor() if continuity and chain and scene["idx"] > chain[0]["idx"] else None
                 if continuity and scene["idx"] > 0 and (scene.get("continues") or not bible):
                     prev = next((s for s in self.repo.scenes(project["id"]) if s["idx"] == scene["idx"] - 1), None)
                     if prev and prev.get("clip_file") and ws.path(prev["clip_file"]).exists():
                         frame = media.last_frame_png(ws.path(prev["clip_file"]),
                                                      ws.path("frames", f"scene_{prev['idx']}_last.png"))
                         seed = frame.read_bytes()
+                        if ref is not None:
+                            seed = media.match_image_colour(seed, ref)
                 with lock:
                     state["running"] += 1
                 try:
@@ -722,10 +811,16 @@ class Engine:
                              if seed is not None else None)
                     if drawn:
                         seed, last = drawn
+                        if ref is not None:
+                            if seed is not None:
+                                seed = media.match_image_colour(seed, ref)
+                            if last is not None:
+                                last = media.match_image_colour(last, ref)
                     elif compact:
                         last = None  # its own last frame is a hug, not a drawn row: no end frame to aim at
                     else:
-                        seed, last = self._keyframes(job, project, profile, client, preset, scene, ws, seed)
+                        seed, last = self._keyframes(job, project, profile, client, preset, scene, ws, seed,
+                                                     anchor=ref)
                     if compact:
                         last = None
                     self._generate_one(job, project, profile, client, preset, scene, ws, seed, last)
@@ -770,7 +865,7 @@ class Engine:
                 name = f"clips/scene_{scene['idx']}_v{scene['version']}.{video.ext}"
                 ws.path(name).write_bytes(video.data)
                 self._keep_prompt(ws, name, video)
-                got = media.duration(ws.path(name))  # validate it is a real video
+                got = media.video_seconds(ws.path(name))  # a real video, not a still or an empty file
                 asked = self._clip_seconds(project, profile, scene, ws)
                 if abs(got - asked) > 1.0:
                     # seen live: muse made 10 s clips for 6 s slots and the song ran 7 s ahead of the picture
@@ -1030,6 +1125,12 @@ class Engine:
         counts = planner.row_counts(scene["visual_prompt"]) if self._counts_objects(project) else None
         if not counts or not self._vision_models(profile):
             return None
+        if planner.row_kinds(scene["visual_prompt"]):
+            # The rig copies the newest object into the next spots, which only works when every
+            # object is the same. Seen live (project 24, scenes 16-22): a row of different animal
+            # figurines got cloned elephants where a tiger and an iguana belonged.
+            log.info("scene %s: no rig frames, the row holds different objects", scene["idx"])
+            return None
         first, final, noun = counts
         made = self._build_rig(job, project, profile, client, chain, scene, ws, state, noun)
         if made is None or not made.count <= first <= final <= made.capacity:
@@ -1111,44 +1212,104 @@ class Engine:
         return made
 
     # keyframes ----------------------------------------------------------
-    def _keyframes(self, job, project, profile, client, preset, scene, ws, seed):
+    def _location_reference(self, project: dict, scene: dict, ws) -> tuple[bytes, bool] | None:
+        """Visual reference frame from an earlier finished clip in the SAME named
+        location AND same camera framing (``same_angle=True``, e.g. returning to
+        the opening wide shot for the closing celebration, or resetting a locked
+        high-angle table to bare between Round 1 and Round 2).
+
+        Different camera angles (e.g. front eye-level -> 50-degree high-angle)
+        are intentionally skipped: image editors repaint faces from scratch when
+        rotating the viewpoint, drifting stylized 3D characters toward
+        photorealism and misplacing furniture."""
+        loc = (scene.get("location") or "").strip().lower()
+        if not loc or not project["options"].get("continuity"):
+            return None
+        ordered = [
+            s for s in self.repo.scenes(project["id"])
+            if s["idx"] < scene["idx"]
+            and (s.get("location") or "").strip().lower() == loc
+            and s.get("clip_file") and ws.path(s["clip_file"]).exists()
+        ]
+        if not ordered:
+            return None
+        want_tags = planner._framing_tags(scene["visual_prompt"])
+        same = next((s for s in ordered if planner._framing_tags(s["visual_prompt"]) == want_tags), None)
+        if same is None:
+            return None
+        try:
+            clip = ws.path(same["clip_file"])
+            out = ws.path("frames", f"scene_{same['idx']}_first.png")
+            frame = media.first_frame_png(clip, out)
+            return frame.read_bytes(), True
+        except media.MediaError:
+            return None
+
+    def _keyframes(self, job, project, profile, client, preset, scene, ws, seed, *, anchor: bytes | None = None):
         """(first, last) frame for the clip. With an image model, a shot with no frame
-        to start from gets a checked first frame drawn from its START, and a counting
-        step gets a checked last frame edited from its first one, so the video model
-        only moves between two right pictures. Anything that fails → the plain clip."""
-        if not profile.get("image_model") or not self._counts_objects(project):
+        to start from gets a checked first frame (derived via image-edit from an
+        earlier clip in the same location when available, else drawn from START),
+        and a counting step gets a checked last frame edited from its first one, so
+        the video model only moves between two right pictures. Anything that fails → the plain clip."""
+        if not profile.get("image_model"):
             return seed, None
         shot, opts = scene["visual_prompt"], project["options"]
         if seed is None:
-            # A later non-counting cut (e.g. closing celebration wide shot) whose
-            # chain never moves objects should stay on the video model's own look
-            # instead of introducing a text-to-image model's different contrast/palette.
-            if scene["idx"] > 0 and not planner.moves_objects(shot):
-                ordered = self.repo.scenes(project["id"])
-                following_moves = False
-                for later in ordered:
-                    if later["idx"] <= scene["idx"]:
-                        continue
-                    if not later.get("continues"):
-                        break
-                    if planner.moves_objects(later["visual_prompt"]):
-                        following_moves = True
-                        break
-                if not following_moves:
+            loc_ref = (self._location_reference(project, scene, ws)
+                       if scene["idx"] > 0 and planner.has_bible(opts) else None)
+            if loc_ref is not None:
+                ref_png, same_angle = loc_ref
+                checks = planner.start_checks(shot) if self._counts_objects(project) else None
+                if same_angle and checks is None:
+                    # Clean reset to the exact same angle & bare scene (e.g. Round 2 table reset
+                    # reusing S00's first frame): skip image editing so faces stay 100% pixel-exact.
+                    seed = ref_png
+                else:
+                    width, height = preset["width"], preset["height"]
+                    size = _image_size(width, height)
+                    seed = self._keyframe(
+                        job, profile, client, scene, ws, "start", checks, (width, height),
+                        lambda fix="": client.edit_image(
+                            profile["image_model"], ref_png,
+                            planner.reframe_start_prompt(opts, shot, scene.get("location") or "",
+                                                         same_angle=same_angle) + fix,
+                            size=size,
+                        ),
+                        ref_seed=ref_png if same_angle else None,
+                        anchor=ref_png,
+                    )
+            elif self._counts_objects(project):
+                # A later non-counting cut without a same-location visual reference
+                # (e.g. closing celebration wide shot) stays on the video model's own
+                # look instead of introducing a text-to-image model's different contrast.
+                if scene["idx"] > 0 and not planner.moves_objects(shot):
+                    ordered = self.repo.scenes(project["id"])
+                    following_moves = False
+                    for later in ordered:
+                        if later["idx"] <= scene["idx"]:
+                            continue
+                        if not later.get("continues"):
+                            break
+                        if planner.moves_objects(later["visual_prompt"]):
+                            following_moves = True
+                            break
+                    if not following_moves:
+                        return None, None
+                checks = planner.start_checks(shot)
+                if not (checks and planner.has_bible(opts)):
                     return None, None
-            checks = planner.start_checks(shot)
-            if not (checks and planner.has_bible(opts)):
-                return None, None
-            width, height = preset["width"], preset["height"]
-            size = "1536x1024" if width > height else "1024x1536" if height > width else "1024x1024"
-            seed = self._keyframe(job, profile, client, scene, ws, "start", checks, (width, height),
-                                  lambda fix="": client.generate_image(profile["image_model"],
-                                                                       planner.start_frame_prompt(
-                                                                           opts, shot, scene.get("location") or "")
-                                                                       + fix, size=size))
+                if scene["idx"] > 0 and not checks.get("count"):
+                    return None, None
+                width, height = preset["width"], preset["height"]
+                size = _image_size(width, height)
+                seed = self._keyframe(job, profile, client, scene, ws, "start", checks, (width, height),
+                                      lambda fix="": client.generate_image(profile["image_model"],
+                                                                           planner.start_frame_prompt(
+                                                                               opts, shot, scene.get("location") or "")
+                                                                           + fix, size=size))
             if seed is None:
                 return None, None
-        if not planner.moves_objects(shot):
+        if not self._counts_objects(project) or not planner.moves_objects(shot):
             return seed, None
         checks = planner.sequence_checks(self.repo.scenes(project["id"]), scene)
         if not checks:
@@ -1160,19 +1321,23 @@ class Engine:
             size = media.image_size(frame)
         except media.MediaError:
             return seed, None
+        edit_size = _image_size(*size)
         last = self._keyframe(job, profile, client, scene, ws, "end", checks, size,
                               lambda fix="": client.edit_image(profile["image_model"], seed,
-                                                               planner.end_frame_prompt(opts, shot) + fix))
+                                                               planner.end_frame_prompt(opts, shot) + fix,
+                                                               size=edit_size),
+                              ref_seed=seed, anchor=anchor or seed)
         return seed, last
 
     def _keyframe(self, job, profile, client, scene, ws, kind: str, checks: dict, size: tuple[int, int],
-                  make) -> bytes | None:
+                  make, *, ref_seed: bytes | None = None, anchor: bytes | None = None) -> bytes | None:
         """One keyframe, made at most ``KEYFRAME_TRIES`` times until the chat model
         confirms it shows ``checks``; kept per scene version so a resumed job
         reuses it. ``None`` when no try passed (or the check could not run)."""
         path = ws.path("keyframes", f"scene_{scene['idx']}_v{scene['version']}_{kind}.png")
         if path.exists():
-            return path.read_bytes()
+            data = path.read_bytes()
+            return media.match_image_colour(data, anchor) if anchor is not None else data
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = path.with_suffix(".raw")
         label = "awal" if kind == "start" else "akhir"
@@ -1199,6 +1364,17 @@ class Engine:
                 continue
             finally:
                 raw.unlink(missing_ok=True)
+            if anchor is not None:
+                path.write_bytes(media.match_image_colour(path.read_bytes(), anchor))
+            if ref_seed is not None:
+                drift = media.image_framing_drift(ref_seed, path.read_bytes())
+                if drift > media.KEYFRAME_FRAMING_BREAK:
+                    log.info("scene %s %s keyframe attempt %s rejected: framing drift %.1f", scene["idx"], kind,
+                             attempt, drift)
+                    fix = (" Keep the exact same wide camera framing, zoom level, and full headroom "
+                           "as the input image; do not crop or zoom in.")
+                    path.unlink(missing_ok=True)
+                    continue
             problems = self._frame_problems(job, profile, client, scene, path, checks)
             if problems == []:
                 log.info("scene %s %s keyframe ok (attempt %s)", scene["idx"], kind, attempt)
@@ -1251,7 +1427,8 @@ class Engine:
         locked = bool(planner._STILL_CAMERA_RE.search(scene["visual_prompt"].split("START:")[0]))
 
         def flaws(clip: Path) -> tuple[Path, list[str] | None, float]:
-            gap = media.seam_gap(prev, clip) if seed is not None and prev else 0.0
+            seeded_from_prev = bool(seed is not None and prev and (scene.get("continues") or not planner.has_bible(project["options"])))
+            gap = media.seam_gap(prev, clip) if seeded_from_prev else 0.0
             found = self._end_state_problems(job, profile, client, scene, clip, checks)
             steps = self._step_problems(job, project, profile, client, scene, clip, ws)
             notes[clip.name] = steps
@@ -1306,7 +1483,7 @@ class Engine:
                 ws.path(name).write_bytes(video.data)
                 self._keep_prompt(ws, name, video)
                 try:
-                    media.duration(ws.path(name))
+                    media.video_seconds(ws.path(name))
                 except media.MediaError:  # a broken file is one take less, never the end of the retakes
                     log.warning("scene %s retake %s unreadable", scene["idx"], extra + 1)
                     ws.path(name).unlink(missing_ok=True)
@@ -1391,16 +1568,25 @@ class Engine:
         return broken
 
     def _seam_gains(self, scenes: list[dict], ws) -> list[tuple[float, float, float]]:
-        seams: list[tuple[float, float, float] | None] = []
-        for i in range(len(scenes) - 1):
-            nxt, gain = scenes[i + 1], None
-            if nxt.get("continues") and nxt["idx"] == scenes[i]["idx"] + 1 and nxt.get("clip_file"):
-                try:
-                    gain = media.seam_colour_gain(ws.path(scenes[i]["clip_file"]), ws.path(nxt["clip_file"]))
-                except media.MediaError:
-                    pass
-            seams.append(gain)
-        return chain_gains(seams)
+        """Match each continuing clip directly to its chain's anchor (first clip's
+        last frame) instead of multiplying sequential seam ratios across 20+ hops."""
+        gains: list[tuple[float, float, float]] = []
+        head: Path | None = None
+        for i, scene in enumerate(scenes):
+            clip = ws.path(scene["clip_file"]) if scene.get("clip_file") else None
+            linked = (i > 0 and scene.get("continues")
+                      and scene["idx"] == scenes[i - 1]["idx"] + 1
+                      and head is not None and clip is not None)
+            if not linked:
+                head = clip
+                gains.append((1.0, 1.0, 1.0))
+                continue
+            try:
+                raw = media.seam_colour_gain(head, clip)
+                gains.append(tuple(max(1 - GAIN_LIMIT, min(1 + GAIN_LIMIT, g)) for g in raw))
+            except media.MediaError:
+                gains.append((1.0, 1.0, 1.0))
+        return gains
 
     @staticmethod
     def _music_path(project: dict, ws) -> Path | None:
@@ -1528,8 +1714,29 @@ class Engine:
         finally:
             COMPOSE_LOCK.release()
 
+    @staticmethod
+    def _real_clip(ws, scene: dict) -> bool:
+        """The scene's clip file exists and is a real video (see :func:`media.video_seconds`)."""
+        path = ws.path(scene["clip_file"])
+        if not path.exists():
+            return False
+        try:
+            media.video_seconds(path)
+        except media.MediaError as exc:
+            log.warning("scene %s clip is not usable: %s", scene["idx"], exc)
+            return False
+        return True
+
     def _compose_locked(self, job, project, preset, scenes, ws, out_name: str, tmp_dir: str) -> dict:
         opts = project["options"]
+        bad = [s["idx"] + 1 for s in scenes if s.get("clip_file") and not self._real_clip(ws, s)]
+        if bad:  # a still would freeze the picture for the whole scene
+            for s in scenes:
+                if s["idx"] + 1 in bad:
+                    self.repo.update_scene(s["id"], clip_status="failed",
+                                           clip_error="File clip bukan video (gambar diam), buat ulang scene ini")
+            raise JobFailed(f"Scene {', '.join(map(str, bad))}: file clip bukan video. Lanjutkan render untuk "
+                            "membuat ulang scene itu.")
         song = self._is_song(project)
         keep_audio = bool(opts.get("keep_clip_audio"))
         settings = self.settings
@@ -1622,6 +1829,9 @@ class Engine:
         narration = media.concat_audio(narr_parts, ws.path(tmp_dir, "narration.wav"))
 
         style = preset["subtitle"]
+        export_preset = presets.resolve_export(project["preset"], settings.render_width, opts.get("export_resolution"))
+        upscale = (export_preset["width"], export_preset["height"]) != (preset["width"], preset["height"])
+        enhance = bool(opts.get("enhance_video")) or export_preset["width"] > preset["width"]
         if song:  # subtitles follow the sung lyrics, not the narration
             cues = planner.parse_lyrics(opts.get("lyrics") or "", offset)
         else:
@@ -1629,19 +1839,28 @@ class Engine:
         ws.path(f"{out_name}.srt").write_text(subtitles.to_srt(cues), encoding="utf-8")
         ass_name = None
         if opts.get("burn_subtitles") and cues:
-            ws.path(f"{out_name}.ass").write_text(subtitles.to_ass(cues, style, preset["width"], preset["height"]),
-                                                  encoding="utf-8")
+            ws.path(f"{out_name}.ass").write_text(
+                subtitles.to_ass(cues, style, export_preset["width"], export_preset["height"]),
+                encoding="utf-8",
+            )
             ass_name = f"{out_name}.ass"
 
-        self._progress(job, 0.95, "Mixing audio & subtitle…")
+        res_label = f"{export_preset['width']}×{export_preset['height']}"
+        self._progress(
+            job, 0.95,
+            f"Enhance & mixing video ({res_label})…" if enhance else "Mixing audio & subtitle…",
+        )
         tmp_final = ws.path(tmp_dir, f"{out_name}.mp4")
         volume = 1.0 if song else float(opts.get("music_volume") or 0.25)  # a song is the main audio
         media.compose_final(video, narration, tmp_final, total_seconds=offset, music=music,
                             music_volume=volume, keep_clip_audio=keep_audio,
-                            subtitles_ass=ass_name, preset=settings.ffmpeg_preset, cwd=ws.root)
+                            subtitles_ass=ass_name, preset=settings.ffmpeg_preset, cwd=ws.root,
+                            out_size=(export_preset["width"], export_preset["height"]) if upscale else None,
+                            enhance=enhance)
         shutil.move(str(tmp_final), str(ws.path(f"{out_name}.mp4")))
         for leftover in ws.path(tmp_dir).glob("*"):
             leftover.unlink(missing_ok=True)
         return {"duration": round(offset, 2), "scenes": len(scenes), "cues": len(cues),
+                "resolution": f"{export_preset['width']}x{export_preset['height']}", "enhanced": enhance,
                 "files": [f"{out_name}.mp4", f"{out_name}.srt"]}
 

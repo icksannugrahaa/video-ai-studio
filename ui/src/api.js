@@ -27,6 +27,7 @@ export const api = {
   put: (path, body, opts) => request('PUT', path, body, opts),
   patch: (path, body, opts) => request('PATCH', path, body, opts),
   del: (path, opts) => request('DELETE', path, undefined, opts),
+  form: (path, formData, opts) => request('POST', path, formData, { ...opts, form: true }),
   upload: (path, file) => {
     const fd = new FormData();
     fd.append('file', file);

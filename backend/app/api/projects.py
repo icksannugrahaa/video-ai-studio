@@ -42,6 +42,10 @@ class Options(BaseModel):
     episodes: int | None = Field(default=None, ge=0, le=planner.SERIES_MAX_EPISODES)
     transition: float | None = Field(default=None, ge=0, le=1.5)
     parallel_clips: bool | None = None
+    auto_post_youtube: bool | None = None
+    export_resolution: int | None = None
+    enhance_video: bool | None = None
+    reference_video: str | None = Field(default=None, max_length=6000)
 
 
 class ProjectBody(BaseModel):
@@ -86,6 +90,8 @@ class EditBody(BaseModel):
 
 class ComposeBody(BaseModel):
     partial: bool = False  # preview.mp4 from the clips that are ready
+    export_resolution: int | None = None
+    enhance_video: bool | None = None
 
 
 class MusicPromptBody(BaseModel):
@@ -115,6 +121,8 @@ def _validate(svc, user: dict, data: dict) -> dict:
         raise HTTPException(400, "profil tidak ditemukan")
     if data.get("options") is not None:
         data["options"] = {k: v for k, v in data["options"].items() if v is not None}
+        if "export_resolution" in data["options"] and data["options"]["export_resolution"] not in presets.EXPORT_RESOLUTIONS:
+            raise HTTPException(400, f"resolusi ekspor tidak didukung (pilih {', '.join(str(r) for r in presets.EXPORT_RESOLUTIONS if r)})")
         if "transition" in data["options"]:
             data["options"]["transition_set"] = True  # the genre's default no longer applies
     return data
@@ -167,10 +175,12 @@ def _detail(svc, user: dict, project: dict) -> dict:
         scene.update(prompt_overhead=full - own, prompt_min_overhead=essential - own)
     song_seconds = _song_seconds(root, project)
     profile = svc.repo.profile(user["id"], project["profile_id"]) if project.get("profile_id") else None
+    publish_posts = svc.repo.social_posts_for_project(user["id"], project["id"])
     return {**project, "scenes": scenes, "files": files, "clips_ready": clips_ready, "prompt_limit": limit,
             "song_seconds": song_seconds, "music_model": (profile or {}).get("music_model") or "",
             "song_off_target": song_off_target(song_seconds, int(project["target_seconds"])),
             "active_job": active, "preview_job": svc.repo.latest_preview_job(project["id"]),
+            "publish_posts": publish_posts,
             "stats": _stats(svc, user, project, scenes),
             "jobs": [j for j in svc.repo.jobs_for_project(user["id"], project["id"], limit=8)
                      if j["kind"] != "preview"][:5]}
@@ -243,6 +253,7 @@ def list_presets(svc=Depends(services)):
 def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
     """Projects plus a small summary (thumbnail clip, progress) for the dashboard cards."""
     out = []
+    publish_map = svc.repo.latest_publish_by_project(user["id"])
     for project in svc.repo.projects(user["id"]):
         scenes = svc.repo.scenes(project["id"])
         root = svc.settings.projects_dir / str(project["id"])
@@ -253,6 +264,7 @@ def list_projects(user: dict = Depends(current_user), svc=Depends(services)):
                     "scene_count": len(scenes), "clips_ready": len(ready),
                     "total_seconds": round(sum(float(s["duration"]) for s in scenes), 1),
                     "thumb_clip": ready[0]["clip_file"] if ready and ready[0]["clip_file"] else None,
+                    "publish_summary": publish_map.get(project["id"]),
                     "active_job": {k: active[k] for k in ("id", "kind", "status", "progress", "message")} if active else None})
     return out
 
@@ -263,12 +275,11 @@ def list_genres():
     return genres.public_list()
 
 
-@router.post("/projects/review-prompt")
-def review_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
-    """Review a video prompt before planning/creating and suggest concrete AI-video fixes."""
+def _prompt_client(svc, user: dict, profile_id: int | None):
+    """(client, chat model) of the chosen profile, or the user's first one with a chat model."""
     profile = None
-    if body.profile_id is not None:
-        profile = svc.repo.profile(user["id"], body.profile_id)
+    if profile_id is not None:
+        profile = svc.repo.profile(user["id"], profile_id)
         if not profile:
             raise HTTPException(400, "profil tidak ditemukan")
     else:
@@ -279,6 +290,25 @@ def review_project_prompt(body: PromptReviewBody, user: dict = Depends(current_u
     client = svc.client_factory(profile["base_url"], svc.box.decrypt(profile["api_key_enc"]))
     if hasattr(client, "http"):
         client.chat_timeout = 300  # allow high-reasoning chat models + failover to finish thinking
+    return client, profile
+
+
+@router.post("/projects/enhance-prompt")
+def enhance_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """Expand a short idea into a structured brief (look, camera, timed beats, priorities)."""
+    client, profile = _prompt_client(svc, user, body.profile_id)
+    try:
+        return planner.enhance_prompt(client, profile["chat_model"], prompt=body.prompt, genre=body.genre,
+                                      preset=body.preset, target_seconds=int(body.target_seconds),
+                                      language=body.language)
+    except (ProviderError, planner.PlanError) as exc:
+        raise HTTPException(502, getattr(exc, "message", None) or str(exc)) from exc
+
+
+@router.post("/projects/review-prompt")
+def review_project_prompt(body: PromptReviewBody, user: dict = Depends(current_user), svc=Depends(services)):
+    """Review a video prompt before planning/creating and suggest concrete AI-video fixes."""
+    client, profile = _prompt_client(svc, user, body.profile_id)
     try:
         return planner.review_prompt(
             client,
@@ -312,7 +342,7 @@ def create_project(body: ProjectBody, user: dict = Depends(current_user), svc=De
 # Carried from one episode to the next: the series' look, cast, places and the render switches.
 _EPISODE_KEEP = ("continuity", "burn_subtitles", "keep_clip_audio", "music_volume", "voice", "music_mode",
                  "music_style", "bible_character", "bible_world", "bible_style", "bible_locations", "genre",
-                 "episodes", "series_outline", "transition", "transition_set", "parallel_clips")
+                 "episodes", "series_outline", "transition", "transition_set", "parallel_clips", "reference_video")
 
 
 @router.post("/projects/{project_id}/next-episode")
@@ -641,6 +671,15 @@ def compose(project_id: int, body: ComposeBody | None = None, user: dict = Depen
         raise HTTPException(400, "belum ada clip yang jadi")
     if not partial and (not scenes or len(ready) != len(scenes)):
         raise HTTPException(400, "semua clip harus sudah jadi — pakai Lanjutkan render atau preview")
+    opt_updates: dict = {}
+    if body and body.export_resolution is not None:
+        if body.export_resolution not in presets.EXPORT_RESOLUTIONS:
+            raise HTTPException(400, "resolusi ekspor tidak didukung")
+        opt_updates["export_resolution"] = body.export_resolution
+    if body and body.enhance_video is not None:
+        opt_updates["enhance_video"] = body.enhance_video
+    if opt_updates:
+        svc.repo.update_project(user["id"], project_id, {"options": opt_updates})
     return _queue(svc, user, project, "compose", {"partial": partial})
 
 

@@ -7,11 +7,15 @@ tracks are PCM 48 kHz so timelines stay sample-exact.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
+
+import numpy as np
+from PIL import Image, UnidentifiedImageError
 
 AUDIO_RATE = 48000
 _TIMEOUT = 1800
@@ -44,7 +48,8 @@ def probe(path: Path) -> dict:
     if not ffprobe:
         raise MediaError("ffprobe tidak ditemukan")
     proc = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,r_frame_rate,nb_frames,duration",
+        [ffprobe, "-v", "error", "-show_entries",
+         "format=duration,format_name:stream=codec_type,codec_name,r_frame_rate,nb_frames,duration",
          "-of", "json", str(path)],
         capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
     )
@@ -55,6 +60,27 @@ def probe(path: Path) -> dict:
 
 def duration(path: Path) -> float:
     return float((probe(path).get("format") or {}).get("duration") or 0.0)
+
+
+MIN_CLIP_SECONDS = 1.0
+_IMAGE_CODECS = {"webp", "png", "mjpeg", "jpeg", "gif", "bmp", "tiff"}
+
+
+def video_seconds(path: Path) -> float:
+    """Length of a real video clip; raises :class:`MediaError` for anything else.
+    Seen live (project 24, scenes 9, 19, 20): the router answered with a WebP still
+    saved as ``.mp4``. ffprobe reads it without error but gives no duration, so the
+    clip passed as made and the final video froze on that picture for the whole scene."""
+    info = probe(path)
+    fmt = info.get("format") or {}
+    streams = [s for s in info.get("streams") or [] if s.get("codec_type") == "video"]
+    codec = (streams[0].get("codec_name") or "").lower() if streams else ""
+    seconds = float(fmt.get("duration") or 0.0)
+    if not streams or codec in _IMAGE_CODECS or "_pipe" in (fmt.get("format_name") or ""):
+        raise MediaError(f"{Path(path).name} bukan video ({codec or fmt.get('format_name') or 'tanpa stream video'})")
+    if seconds < MIN_CLIP_SECONDS:
+        raise MediaError(f"{Path(path).name} terlalu pendek ({seconds:.1f} detik)")
+    return seconds
 
 
 def video_fps(path: Path) -> float:
@@ -197,6 +223,70 @@ def frame_at(video: Path, seconds: float, out_image: Path) -> Path:
     return Path(out_image)
 
 
+def sample_frames(video: Path, count: int, out_dir: Path, *, width: int = 512,
+                  seconds: float | None = None) -> list[tuple[float, Path]]:
+    """``count`` small JPEG frames spread evenly over the video, as ``(second, path)``.
+    Seeking before ``-i`` keeps each grab cheap on a phone; frames that fail are skipped."""
+    total = seconds if seconds is not None else duration(video)
+    if total <= 0 or count <= 0:
+        raise MediaError("durasi video tidak terbaca")
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out = []
+    for i in range(count):
+        at = round((i + 0.5) * total / count, 2)
+        dst = Path(out_dir) / f"frame_{i:02d}.jpg"
+        try:
+            _run(["-ss", f"{at:.2f}", "-i", video, "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "4", dst],
+                 timeout=120)
+        except MediaError:
+            continue
+        if dst.exists() and dst.stat().st_size:
+            out.append((at, dst))
+    if not out:
+        raise MediaError("gagal mengambil frame dari video")
+    return out
+
+
+def contact_sheet(frames: list[tuple[float, Path]], dst: Path, *, cols: int = 4, tile_width: int = 320) -> Path:
+    """All frames on one JPEG grid in reading order, each tile labelled "n  m:ss".
+    Some chat gateways take only one image per message (seen live: muse-web
+    answered one frame and failed on two)."""
+    from PIL import ImageDraw
+
+    tiles = []
+    for at, path in frames:
+        try:
+            with Image.open(path) as img:
+                tile = img.convert("RGB")
+        except (OSError, UnidentifiedImageError):
+            continue
+        height = max(1, round(tile.height * tile_width / tile.width))
+        tiles.append((at, tile.resize((tile_width, height))))
+    if not tiles:
+        raise MediaError("tidak ada frame untuk contact sheet")
+    cols = max(1, min(cols, len(tiles)))
+    rows = -(-len(tiles) // cols)
+    cell_h = max(t.height for _, t in tiles)
+    sheet = Image.new("RGB", (cols * tile_width, rows * cell_h), (16, 16, 16))
+    draw = ImageDraw.Draw(sheet)
+    for i, (at, tile) in enumerate(tiles):
+        x, y = (i % cols) * tile_width, (i // cols) * cell_h
+        sheet.paste(tile, (x, y))
+        label = f"{i + 1}  {int(at // 60)}:{int(at % 60):02d}"
+        draw.rectangle((x, y, x + 8 + 7 * len(label), y + 16), fill=(0, 0, 0))
+        draw.text((x + 4, y + 2), label, fill=(255, 255, 0))
+    sheet.save(dst, "JPEG", quality=80)
+    return Path(dst)
+
+
+def speech_audio(video: Path, dst: Path, *, max_seconds: float = 300) -> Path:
+    """Mono 16 kHz MP3 of the video's sound (small enough to send for transcription)."""
+    _run(["-i", video, "-t", f"{max_seconds:.0f}", "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", dst], timeout=300)
+    if not Path(dst).exists():
+        raise MediaError("gagal mengambil audio")
+    return Path(dst)
+
+
 def first_frame_png(video: Path, out_png: Path) -> Path:
     """The clip's first frame (what it started from)."""
     _run(["-i", video, "-frames:v", "1", out_png])
@@ -277,6 +367,53 @@ def _grey_frame(path: Path, *, last: bool) -> bytes | None:
 
 # Measured on 17 real muse clips (project 19 lab, 2026-11-29): framing kept 1.2-29.4, zoomed in 91.8-139.1.
 FRAMING_BREAK = 60.0
+# Edited end keyframes (16:9 seed -> image edit): uncropped edits measure 5-20 on border/top drift;
+# a 1:1 centre-cropped edit (project 24 scene 9, chopping the teacher's head) measures 53.8.
+KEYFRAME_FRAMING_BREAK = 35.0
+
+
+def image_framing_drift(before_png: bytes, after_png: bytes) -> float:
+    """How far an edited keyframe shifted its outer borders compared to the seed
+    frame: catches silent zoom-ins or aspect-ratio centre crops before they enter
+    a continuing video chain."""
+    try:
+        w, h = _GAP_SIZE
+        a = np.asarray(Image.open(io.BytesIO(before_png)).convert("L").resize((w, h), Image.Resampling.BOX),
+                       dtype=np.float32)
+        b = np.asarray(Image.open(io.BytesIO(after_png)).convert("L").resize((w, h), Image.Resampling.BOX),
+                       dtype=np.float32)
+    except (OSError, ValueError, UnidentifiedImageError):
+        return 0.0
+    if float(a.std()) < 1.0 or float(b.std()) < 1.0:
+        return 0.0
+    band = max(1, w // 8)
+    sides = float(np.abs(a[:, :band] - b[:, :band]).mean() + np.abs(a[:, -band:] - b[:, -band:]).mean())
+    top = float(np.abs(a[:max(1, h // 6), :] - b[:max(1, h // 6), :]).mean())
+    return max(sides, top * 1.5)
+
+
+def match_image_colour(image_png: bytes, reference_png: bytes, *,
+                       max_scale: float = 1.35, max_shift: float = 40.0) -> bytes:
+    """Match an image's YCbCr luma/chroma distribution (mean & std) to
+    ``reference_png`` so long continuing I2V chains do not accumulate per-hop
+    colour-matrix or exposure drift. Falls back to ``image_png`` on invalid data."""
+    try:
+        src_img = Image.open(io.BytesIO(image_png)).convert("YCbCr")
+        ref_img = Image.open(io.BytesIO(reference_png)).convert("YCbCr")
+    except (OSError, ValueError, UnidentifiedImageError):
+        return image_png
+    src = np.asarray(src_img, dtype=np.float32)
+    ref = np.asarray(ref_img, dtype=np.float32)
+    out = np.empty_like(src)
+    for c in range(3):
+        sm, ss = float(src[:, :, c].mean()), float(src[:, :, c].std())
+        rm, rs = float(ref[:, :, c].mean()), float(ref[:, :, c].std())
+        scale = float(np.clip(rs / ss, 1.0 / max_scale, max_scale)) if ss > 1.0 and rs > 1.0 else 1.0
+        shift = float(np.clip(rm - sm, -max_shift, max_shift))
+        out[:, :, c] = np.clip((src[:, :, c] - sm) * scale + sm + shift, 0.0, 255.0)
+    buf = io.BytesIO()
+    Image.fromarray(out.astype(np.uint8), mode="YCbCr").convert("RGB").save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def framing_drift(path: Path) -> float:
@@ -561,9 +698,11 @@ def fit_audio(src: Path | None, dst: Path, seconds: float) -> Path:
 
 def compose_final(video: Path, narration: Path, dst: Path, *, total_seconds: float,
                   music: Path | None = None, music_volume: float = 0.25, keep_clip_audio: bool = False,
-                  subtitles_ass: str | None = None, preset: str = "veryfast", cwd: Path | None = None) -> Path:
+                  subtitles_ass: str | None = None, preset: str = "veryfast", cwd: Path | None = None,
+                  out_size: tuple[int, int] | None = None, enhance: bool = False) -> Path:
     """Mix narration (+ ducked music, + optional clip audio), normalise loudness
-    to -14 LUFS and burn the ASS subtitles (path relative to ``cwd``)."""
+    to -14 LUFS, optionally upscale/enhance detail for YouTube (1080p/1440p/4K),
+    and burn the ASS subtitles at full output resolution (path relative to ``cwd``)."""
     args: list = ["-i", video, "-i", narration]
     if music is not None:
         args += ["-stream_loop", "-1", "-i", music]
@@ -584,9 +723,32 @@ def compose_final(video: Path, narration: Path, dst: Path, *, total_seconds: flo
     # amix divides by the input count; scale back so narration stays at 0 dB.
     graph.append(f"{''.join(mix)}amix=inputs={len(mix)}:duration=longest:dropout_transition=0,"
                  f"volume={len(mix)},loudnorm=I=-14:TP=-1.5:LRA=11,aresample={AUDIO_RATE}[aout]")
-    graph.append(f"[0:v]ass={subtitles_ass}[vout]" if subtitles_ass else "[0:v]null[vout]")
+    vfilters: list[str] = []
+    if enhance:
+        # Subtle temporal denoise cleans AI compression noise before upscaling.
+        if has_filter("hqdn3d"):
+            vfilters.append("hqdn3d=1.2:1.0:2.5:2.0")
+    if out_size:
+        ow, oh = int(out_size[0]), int(out_size[1])
+        vfilters.append(f"scale={ow}:{oh}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1")
+    if enhance:
+        if has_filter("cas"):
+            vfilters.append("cas=strength=0.35")
+        elif has_filter("unsharp"):
+            vfilters.append("unsharp=5:5:0.45:3:3:0.0")
+        if has_filter("deband"):
+            vfilters.append("deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1")
+        if has_filter("eq"):
+            vfilters.append("eq=contrast=1.03:saturation=1.04")
+    if subtitles_ass:
+        vfilters.append(f"ass={subtitles_ass}")
+    graph.append(f"[0:v]{','.join(vfilters)}[vout]" if vfilters else "[0:v]null[vout]")
+    high_quality = bool(enhance or out_size)
+    vcodec = ["-c:v", "libx264", "-preset", preset, "-crf", "18" if high_quality else "22", "-pix_fmt", "yuv420p"]
+    if high_quality:
+        vcodec += ["-profile:v", "high", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+    acodec = ["-c:a", "aac", "-b:a", "192k" if high_quality else "160k"]
     args += ["-filter_complex", ";".join(graph), "-map", "[vout]", "-map", "[aout]",
-             "-t", f"{total_seconds:.3f}", "-c:v", "libx264", "-preset", preset, "-crf", "22",
-             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", dst]
+             "-t", f"{total_seconds:.3f}", *vcodec, *acodec, "-movflags", "+faststart", dst]
     _run(args, cwd=cwd)
     return Path(dst)

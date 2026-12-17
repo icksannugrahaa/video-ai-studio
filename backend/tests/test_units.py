@@ -1606,3 +1606,52 @@ def test_opaque_basket_high_angle_pov_and_fixed_flow_clip_and_flex_sync():
     plan = flex_plan(slots, fades, clips)
     assert plan is not None
     assert abs(plan[0]["length"] - 7.0) <= FLEX_DRIFT + 0.01
+
+
+# Seen live (project 24, scenes 17-22): the row count was right while a tiger had turned into a
+# second elephant, so every later shot started from the wrong animals.
+_KIND_SHOT = ("Front wide locked-off shot. START: two figurines. ACTION: Ibu Sari reaches into the basket, takes one "
+              "solid matte-orange tiger figurine and sets it down. END: Ibu Sari stands beside the basket on the low "
+              "stool, and on the tabletop from screen-left to screen-right sit exactly three figurines: one solid "
+              "matte-orange tiger figurine, one solid matte-grey elephant figurine, and one solid matte-pink flamingo "
+              "figurine.")
+
+
+def test_end_checks_name_each_object_of_a_row_of_different_objects():
+    checks = planner.end_checks(_KIND_SHOT)
+    assert checks["count"] == 3 and checks["noun"] == "figurines"
+    assert checks["kinds"] == [("tiger", "orange tiger", 1), ("elephant", "grey elephant", 1),
+                               ("flamingo", "pink flamingo", 1)]
+    question = planner.end_question(checks)
+    assert "tiger (orange tiger)" in question and '"kinds":{"tiger":0,"elephant":0,"flamingo":0}' in question
+
+
+def test_a_row_of_the_same_objects_has_no_kinds():
+    same = "START: a. ACTION: takes one apple from the basket. END: exactly three large red apples lie in a row."
+    assert "kinds" not in (planner.end_checks(same) or {})
+    assert planner.row_kinds(same) is None
+    # names that do not add up to the count are not trusted
+    assert planner.row_kinds("END: exactly three figurines: one tiger figurine and one elephant figurine.") is None
+
+
+def test_an_object_that_turned_into_another_blocks_the_take():
+    checks = planner.end_checks(_KIND_SHOT)
+    found = planner.end_problems(checks, {"count": 3, "visible": {"basket": True},
+                                          "kinds": {"tiger": 0, "elephant": 2, "flamingo": 1}})
+    assert found == ["jenis tiger 0, seharusnya 1", "jenis elephant 2, seharusnya 1"]
+    assert planner.row_wrong(found) and planner.blocking(found) == found
+    assert planner.end_problems(checks, {"count": 3, "kinds": {"tiger": "satu"}}) == []  # no clear answer, no bill
+    note = planner.retake_note(found, _KIND_SHOT)
+    assert "0 tiger instead of 1" in note and "orange tiger figurine turned into another animal" in note
+    error = planner.findings_note(found)
+    assert planner.findings_of(error) == found
+    assert not planner.count_right(error)
+
+
+def test_a_router_job_that_lost_its_upstream_is_tried_again():
+    from app.providers.client import is_connection_failure, is_policy_refusal
+    assert is_connection_failure("Semua provider video gagal: muse → endpoint video tidak ditemukan (3 varian dicoba)")
+    assert is_connection_failure("Semua provider video gagal: muse → endpoint video tidak dapat dihubungi")
+    assert not is_connection_failure("model tidak ditemukan")
+    assert not is_connection_failure("prompt melanggar kebijakan konten")
+    assert not is_policy_refusal("endpoint video tidak ditemukan (3 varian dicoba)")

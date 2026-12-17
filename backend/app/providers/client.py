@@ -20,6 +20,7 @@ CHAT_TIMEOUT = 420  # longest silence between bytes of a chat stream (allows Neo
 CHAT_MAX_WAIT = 15 * 60
 RETRYABLE_STATUS = (408, 409, 425, 429)
 TTS_TIMEOUT = 120
+STT_TIMEOUT = 300
 IMAGE_TIMEOUT = 300
 VIDEO_SUBMIT_TIMEOUT = 120
 VIDEO_SYNC_TIMEOUT = 900
@@ -34,6 +35,19 @@ _POLICY_MARKERS = ("copyright", "moderation", "sensitive", "policy", "inappropri
                    "violat", "not allowed")
 
 
+# Seen live (project 24, job 303): on an unstable connection the router failed the job with
+# status 404 "endpoint video tidak ditemukan (3 varian dicoba)" between 504 timeouts and
+# "tidak dapat dihubungi"; the clip was never made, so trying again bills nothing.
+_CONNECTION_MARKERS = ("tidak dapat dihubungi", "tidak ditemukan (", "varian dicoba", "tidak merespons",
+                       "connection", "unreachable", "timed out", "timeout")
+
+
+def is_connection_failure(message: str) -> bool:
+    """Whether a failed router job says the upstream could not be reached (worth another try)."""
+    text = (message or "").lower()
+    return any(marker in text for marker in _CONNECTION_MARKERS)
+
+
 def is_policy_refusal(message: str) -> bool:
     text = (message or "").lower()
     return any(marker in text for marker in _POLICY_MARKERS)
@@ -43,7 +57,8 @@ _KIND_PATTERNS = (
     ("music", r"lyria|suno|musicgen|(^|[-_./])music([-_./\d]|$)"),
     ("image", r"dall-?e|gpt[-_]?image|flux|imagen|sdxl|seedream|-image"),
     ("tts", r"(^|[-_./])tts([-_./\d]|$)|text-to-speech|aura"),
-    ("stt", r"whisper|transcribe|(^|[-_./])asr([-_./\d]|$)"),
+    # Deepgram's bare "nova" / "nova-3" are STT; Amazon's "nova-pro" / "nova-2-lite" are chat
+    ("stt", r"whisper|transcribe|speech-to-text|(^|[-_./])(asr|stt)([-_./\d]|$)|(^|[-_./])nova(-\d)?$"),
     ("embedding", r"embed"),
 )
 
@@ -223,6 +238,23 @@ class ProviderClient:
             return base64.b64decode(payload.get("audio") or "")
         return resp.content
 
+    # ── speech-to-text ─────────────────────────────────────────────────
+    def transcribe(self, model: str, audio: bytes, filename: str = "audio.mp3", language: str = "") -> str:
+        """Transcript of an audio file (``POST /v1/audio/transcriptions``, multipart)."""
+        data = {"model": model}
+        if language:
+            data["language"] = language
+        resp = self._call("POST", f"{self.base}/v1/audio/transcriptions", "transkripsi",
+                          headers=self._headers(False), data=data,
+                          files={"file": (filename, audio, "application/octet-stream")}, timeout=STT_TIMEOUT)
+        if resp.status_code != 200:
+            raise self._error(resp, "transkripsi")
+        try:
+            body = resp.json()
+        except ValueError:
+            return (resp.text or "").strip()
+        return str((body or {}).get("text") or "").strip() if isinstance(body, dict) else ""
+
     # ── images (keyframes) ─────────────────────────────────────────────
     def generate_image(self, model: str, prompt: str, *, size: str | None = None) -> bytes:
         body: dict = {"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
@@ -351,7 +383,7 @@ class ProviderClient:
                     raise ProviderError(f"ditolak filter konten/hak cipta model {label} — ubah {what} "
                                         f"({message[-220:]})", status=422, retryable=False)
                 raise ProviderError(f"job {label} gagal: {message}", status=status_code,
-                                    retryable=status_code >= 500 or status_code == 429)
+                                    retryable=status_code >= 500 or status_code == 429 or is_connection_failure(message))
         raise ProviderError(f"job {label} melebihi batas waktu", status=504)
 
     # ── music ──────────────────────────────────────────────────────────

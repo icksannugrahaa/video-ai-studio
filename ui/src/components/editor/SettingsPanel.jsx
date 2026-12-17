@@ -12,8 +12,15 @@ const pick = (p) => ({
   profile_id: p.profile_id || '', voice: p.options.voice || '', continuity: p.options.continuity,
   burn_subtitles: p.options.burn_subtitles, keep_clip_audio: p.options.keep_clip_audio,
   transition: p.options.transition ?? 0.5, parallel_clips: !!p.options.parallel_clips,
+  export_resolution: Number(p.options.export_resolution || 0), enhance_video: !!p.options.enhance_video,
   genre: p.options.genre || 'auto', episodes: p.options.episodes ?? 1,
 });
+const EXPORT_RES_CHOICES = [
+  [0, 'sp.resAuto'],
+  [1080, 'sp.res1080'],
+  [1440, 'sp.res1440'],
+  [2160, 'sp.res2160'],
+];
 const EPISODE_CHOICES = [[1, 'projects.single'], [0, 'projects.seriesAuto'], [3, 'projects.seriesN'], [5, 'projects.seriesN'], [10, 'projects.seriesN']];
 
 export default function SettingsPanel({ project, profiles, presets, genres = [], busy, run, onDelete }) {
@@ -56,6 +63,7 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
       profile_id: form.profile_id ? Number(form.profile_id) : null,
       options: { continuity: form.continuity, burn_subtitles: form.burn_subtitles, keep_clip_audio: form.keep_clip_audio,
         voice: form.voice, transition: Number(form.transition), parallel_clips: form.parallel_clips,
+        export_resolution: Number(form.export_resolution), enhance_video: form.enhance_video,
         genre: form.genre, ...(seasonFixed ? {} : { episodes: genre?.series ? Number(form.episodes) : 1 }) },
     }), t('settings.savedProject'));
     if (result) setForm(pick(result));
@@ -142,7 +150,20 @@ export default function SettingsPanel({ project, profiles, presets, genres = [],
         <p className="faint small" style={{ margin: '8px 0 0' }}>{t('sp.transitionNote')}</p>
       </div>
 
+      <div>
+        <div className="opt-label">{t('sp.exportRes')}</div>
+        <div className="chips">
+          {EXPORT_RES_CHOICES.map(([v, label]) => (
+            <button type="button" key={v} className={`chip${Number(form.export_resolution) === v ? ' active' : ''}`}
+              onClick={() => set('export_resolution')(v)}>{t(label)}</button>
+          ))}
+        </div>
+        <p className="faint small" style={{ margin: '8px 0 0' }}>{t('sp.exportResHint')}</p>
+      </div>
+
       <div className="stack tight">
+        <Switch checked={form.enhance_video} onChange={set('enhance_video')} label={t('sp.enhanceVideo')}
+          hint={t('sp.enhanceVideoHint')} />
         <Switch checked={form.continuity} onChange={set('continuity')} label={t('sp.continuity')}
           hint={t('sp.continuityHint')} />
         <Switch checked={form.burn_subtitles} onChange={set('burn_subtitles')} label={t('sp.burnSubtitles')}

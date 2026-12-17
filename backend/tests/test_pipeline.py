@@ -828,6 +828,113 @@ def test_chain_gains_carry_along_a_chain_and_reset_on_a_new_shot():
     assert gains[4][0] == pytest.approx(0.85)
 
 
+def test_match_image_colour_restores_drifted_frame_and_falls_back_on_bad_bytes():
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def make_png(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    rng = np.random.default_rng(7)
+    base = np.zeros((72, 128, 3), dtype=np.float32)
+    base[:, :, 0] = np.clip(170 + rng.normal(0, 22, (72, 128)), 0, 255)
+    base[:, :, 1] = np.clip(136 + rng.normal(0, 22, (72, 128)), 0, 255)
+    base[:, :, 2] = np.clip(98 + rng.normal(0, 22, (72, 128)), 0, 255)
+    drifted = base.copy()
+    drifted[:, :, 0] = np.clip(drifted[:, :, 0] - 32, 0, 255)
+    drifted[:, :, 1] = np.clip(drifted[:, :, 1] + 5, 0, 255)
+    drifted[:, :, 2] = np.clip(drifted[:, :, 2] + 8, 0, 255)
+
+    ref_png = make_png(base)
+    drifted_png = make_png(drifted)
+    matched_png = media.match_image_colour(drifted_png, ref_png)
+    matched = np.asarray(Image.open(io.BytesIO(matched_png)).convert("RGB"), dtype=np.float32)
+    for c in range(3):
+        assert abs(matched[:, :, c].mean() - base[:, :, c].mean()) < 4.0
+    assert media.match_image_colour(b"not-a-png", ref_png) == b"not-a-png"
+
+
+def test_image_framing_drift_catches_zoom_crop_and_allows_centre_edit():
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def make_png(arr):
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8), mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    img = np.full((180, 320, 3), 180, dtype=np.uint8)
+    img[:30, :, :] = 40      # dark ceiling / upper wall border
+    img[:, :40, :] = 60      # left window frame
+    img[:, -40:, :] = 230    # right bright wall
+    img[110:170, 80:240, :] = 120  # wooden tabletop in interior so zoomed crop has texture
+    same_framing = img.copy()
+    same_framing[80:120, 140:180, :] = [210, 30, 30]  # red object placed on centre table
+    zoomed = img[35:155, 50:270, :]                   # cropped / zoomed-in edit
+    zoomed = np.asarray(Image.fromarray(zoomed).resize((320, 180), Image.Resampling.BILINEAR))
+
+    assert media.image_framing_drift(make_png(img), make_png(same_framing)) < media.KEYFRAME_FRAMING_BREAK
+    assert media.image_framing_drift(make_png(img), make_png(zoomed)) > media.KEYFRAME_FRAMING_BREAK
+
+
+def test_image_size_matches_aspect_ratios():
+    from app.engine import _image_size
+    assert _image_size(1280, 720) == "1792x1024"
+    assert _image_size(720, 1280) == "1024x1792"
+    assert _image_size(1024, 1024) == "1024x1024"
+
+
+def test_moves_objects_catches_split_placement_without_from_basket():
+    split_place = (
+        "Elevated high-angle shot. START: Exactly one large red apple sits on the tabletop. "
+        "ACTION: Ibu Sari moves her right hand over the tabletop, places one plain bright-blue ball "
+        "directly to the screen-left of the apple, and withdraws her hand. "
+        "END: Exactly two objects sit still on the tabletop."
+    )
+    static_nod = (
+        "Elevated high-angle shot. START: Exactly two objects sit still on the tabletop. "
+        "ACTION: Ibu Sari smiles and nods warmly to the beat while the children sing along. "
+        "END: Exactly two objects sit still on the tabletop."
+    )
+    assert planner.moves_objects(split_place) is True
+    assert planner.moves_objects(static_nod) is False
+
+
+def test_resolve_export_and_reframe_start_prompt():
+    from app.pipeline import presets
+    assert (presets.resolve_export("youtube", 720, 0)["width"],
+            presets.resolve_export("youtube", 720, 0)["height"]) == (1280, 720)
+    assert (presets.resolve_export("youtube", 720, 1080)["width"],
+            presets.resolve_export("youtube", 720, 1080)["height"]) == (1920, 1080)
+    assert (presets.resolve_export("youtube", 720, 1440)["width"],
+            presets.resolve_export("youtube", 720, 1440)["height"]) == (2560, 1440)
+    assert (presets.resolve_export("youtube", 720, 2160)["width"],
+            presets.resolve_export("youtube", 720, 2160)["height"]) == (3840, 2160)
+    p_same = planner.reframe_start_prompt({"bible_style": "3D"}, "Wide front shot. START: 4 objects on table.",
+                                          "Classroom", same_angle=True)
+    p_diff = planner.reframe_start_prompt({"bible_style": "3D"}, "High-angle shot. START: Bare table.",
+                                          "Classroom", same_angle=False)
+    assert "do NOT add, remove, or duplicate any person" in p_same
+    assert "Reframe this EXACT scene" in p_diff
+
+
+@needs_ffmpeg
+def test_compose_final_enhances_and_upscales_to_target_resolution(tmp_path):
+    import subprocess
+    clip = _colour_clip(tmp_path / "src.mp4", [("0xaa8866", 2.0)])
+    nar = tmp_path / "nar.wav"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=2", "-ar", "48000", "-ac", "1", str(nar)],
+                   check=True, stdin=subprocess.DEVNULL)
+    out = media.compose_final(clip, nar, tmp_path / "out.mp4", total_seconds=2.0,
+                              preset="ultrafast", out_size=(320, 180), enhance=True)
+    assert media.image_size(out) == (320, 180)
+
+
 def test_trimmed_end_cuts_a_still_tail_within_the_slowdown_limit():
     from app.engine import trimmed_end
     assert trimmed_end(10.08, 8.9, 10.0) == 8.9
@@ -1896,3 +2003,19 @@ def test_a_provider_failure_on_a_retake_is_asked_again_not_the_end_of_retakes(ap
     detail = client.get(f"/api/projects/{pid}").json()
     assert detail["jobs"][0]["status"] == "succeeded", detail["jobs"][0]["message"]
     assert detail["scenes"][0]["clip_file"].endswith("_retake.mp4") and not detail["scenes"][0]["clip_error"]
+
+
+@needs_ffmpeg
+def test_a_still_image_saved_as_a_clip_is_not_a_video(tmp_path):
+    # seen live (project 24): the router sent a WebP still for three clips; it froze the final video
+    import subprocess
+    still = tmp_path / "scene_8_v1.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x36", "-frames:v", "1",
+                    "-f", "webp", str(still)], check=True)
+    assert media.duration(still) == 0.0  # what let it through before
+    with pytest.raises(media.MediaError, match="bukan video"):
+        media.video_seconds(still)
+    clip = tmp_path / "real.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x36:d=2", "-pix_fmt", "yuv420p",
+                    str(clip)], check=True)
+    assert media.video_seconds(clip) == pytest.approx(2.0, abs=0.1)
